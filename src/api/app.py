@@ -164,6 +164,8 @@ def _signature_header(request: Request) -> str | None:
 def _build_default_app() -> FastAPI:
     from src.config.settings import CLOUD_API_CONFIG
     from src.repositories.database import engine
+    from src.services.hearing_replies import handle_hearing_button
+    from src.services.hearings import REF_TYPE as HEARING_SUMMARY
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     return create_app(
@@ -173,6 +175,7 @@ def _build_default_app() -> FastAPI:
             phone_number_id=CLOUD_API_CONFIG["phone_number_id"] or None,
         ),
         engine,
+        button_handlers={HEARING_SUMMARY: handle_hearing_button},
     )
 
 

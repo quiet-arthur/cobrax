@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, Column, Integer, String, Boolean, Date, DateTime, ForeignKey, Text
+from sqlalchemy import JSON, Column, Integer, String, Boolean, Date, DateTime, ForeignKey, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 from src.repositories.database import Base
 
@@ -161,3 +161,47 @@ class InboundMessage(Base):
     sent_at = Column(DateTime, nullable=False)              # timestamp informado pela Meta
     received_at = Column(DateTime, nullable=False)          # quando o webhook chegou aqui
     handled_at = Column(DateTime, nullable=True)            # quando um handler tratou o clique
+
+
+# ── Aviso de audiências ao síndico ────────────────────────────────────────────
+
+class HearingNoticeStatus:
+    """
+    - queued:  resumo enfileirado no outbox (o envio em si é acompanhado lá).
+    - skipped: não foi possível avisar (ex: condomínio sem telefone). Uma nova
+               execução reavalia e, se o contato aparecer antes da audiência,
+               passa para queued.
+    """
+    QUEUED = "queued"
+    SKIPPED = "skipped"
+
+
+class HearingNotice(Base):
+    """
+    Resumo das audiências de UM condomínio em UMA data, avisado ao síndico.
+
+    Guarda a "foto" das audiências no momento do aviso (`hearings`): é dela
+    que sai a lista enviada quando o síndico toca em "Ver detalhes", para que
+    a resposta bata com o resumo que ele recebeu. A mensagem no outbox aponta
+    para cá por ref_type="hearing_summary" / ref_id=<id>.
+    """
+    __tablename__ = "hearing_notices"
+    __table_args__ = (UniqueConstraint("condo_id", "hearing_date", name="uq_hearing_notice_condo_date"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    condo_id = Column(Integer, nullable=False, index=True)    # id da pessoa (cliente) no EasyJur
+    condo_name = Column(String, nullable=False)
+    hearing_date = Column(Date, nullable=False)
+    send_on = Column(Date, nullable=False)                    # data prevista do aviso (dias úteis antes)
+
+    status = Column(String, nullable=False)                   # HearingNoticeStatus
+    skip_reason = Column(String, nullable=True)
+    recipient = Column(String, nullable=True)                 # E.164 sem '+'
+    recipient_name = Column(String, nullable=True)
+    recipient_source = Column(String, nullable=True)          # "sindico" | "condominio"
+
+    hearings = Column(JSON, nullable=False)                   # lista de HearingDetail (dicts)
+    outbox_message_id = Column(Integer, ForeignKey("outbox_messages.id"), nullable=True)
+
+    created_at = Column(DateTime, nullable=False)
+    updated_at = Column(DateTime, nullable=False)

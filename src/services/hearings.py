@@ -1,0 +1,394 @@
+"""
+Aviso de audiências ao síndico
+------------------------------
+Produtor do outbox: lê as audiências abertas na agenda do EasyJur e, para cada
+condomínio com audiência(s) numa data, enfileira o template aprovado
+`aviso_audiencias_resumo_v1` para o síndico:
+
+    {{1}} = condomínio, {{2}} = data (dd/mm/aaaa), {{3}} = quantidade de audiências
+    botões: "Ver detalhes" / "Falar com o escritório"
+
+Regras (definidas com o escritório em 29/11/2026):
+  - Gatilho: a etapa "Comunicar cliente" do workflow da audiência, ABERTA e com
+    data até hoje. É o escritório que controla a agenda: sem a etapa (ou com
+    ela concluída/cancelada) a audiência NÃO é avisada; mudar a data da etapa
+    muda o dia do aviso.
+  - Dados: vêm do item PRINCIPAL da agenda (data/hora da audiência) e do
+    processo (número, unidade, parte contrária, vara). A audiência precisa
+    estar aberta e no futuro.
+  - Só condomínios. Clientes pessoa física/empresa ficam de fora (por ora).
+  - Destinatário: o síndico listado em "pessoas vinculadas" do condomínio,
+    pelo celular do PRÓPRIO cadastro dele (nome idêntico, sem ambiguidade);
+    na falta, o celular do cadastro do condomínio; sem nenhum, o aviso fica
+    registrado como `skipped` e é reavaliado na próxima execução.
+  - Um aviso por condomínio por data (idempotente: rodar de novo não reenvia).
+"""
+import datetime
+import logging
+import re
+import unicodedata
+from dataclasses import asdict, dataclass, field
+from typing import Protocol
+
+from sqlalchemy.orm import Session
+
+from src.domain.models import HearingNotice, HearingNoticeStatus
+from src.repositories import hearing_notices as notices_repo
+from src.repositories import outbox as outbox_repo
+from src.services.notifier import _normalize_phone
+
+
+logger = logging.getLogger(__name__)
+
+# ── Regras de negócio ─────────────────────────────────────────────────────────
+
+WORKFLOW_CONCILIACAO: int = 151975       # "AUDIÊNCIA DE CONCILIAÇÃO"
+WORKFLOW_INSTRUCAO: int = 152187         # "AUDIÊNCIA DE INSTRUÇÃO E JULGAMENTO"
+
+# Etapa "Comunicar cliente" de cada workflow (id_subprazo no EasyJur).
+# O prazo (2 dias úteis na conciliação, 3 na instrução) é configurado no
+# próprio workflow: o EasyJur já grava a etapa com a data certa.
+STEP_COMUNICAR_CONCILIACAO: int = 247301
+STEP_COMUNICAR_INSTRUCAO: int = 229760
+COMMUNICATE_STEPS: tuple[int, ...] = (STEP_COMUNICAR_CONCILIACAO, STEP_COMUNICAR_INSTRUCAO)
+
+HEARING_KIND_LABEL: dict[int, str] = {
+    WORKFLOW_CONCILIACAO: "Conciliação",
+    WORKFLOW_INSTRUCAO: "Instrução e julgamento",
+}
+
+# Etapas vencidas há até N dias ainda são avisadas (servidor fora do ar num
+# dia, por ex.), desde que a audiência ainda não tenha acontecido.
+CATCH_UP_DAYS: int = 7
+# Etapas abertas com data FUTURA também são lidas: se o condomínio tem outra
+# audiência na mesma data cuja etapa só vence depois, ela já entra no mesmo
+# resumo (senão ficaria de fora, pois só há um aviso por condomínio e data).
+LOOKAHEAD_DAYS: int = 21
+
+TEMPLATE_NAME: str = "aviso_audiencias_resumo_v1"
+TEMPLATE_LANGUAGE: str = "pt_BR"
+REF_TYPE: str = "hearing_summary"
+
+# Papéis em "pessoas vinculadas" que contam como responsável pelo condomínio
+_RESPONSIBLE_ROLES: tuple[str, ...] = ("SINDIC", "REPRESENTANTE")
+
+
+# ── Tipos ─────────────────────────────────────────────────────────────────────
+
+class EasyJurReader(Protocol):
+    """O que este serviço usa do EasyJurClient (facilita testar com um fake)."""
+
+    def list_agenda(self, **filters) -> list[dict]: ...
+    def get_agenda(self, agenda_id: int) -> dict | None: ...
+    def get_processo(self, processo_id: int) -> dict | None: ...
+    def get_pessoa(self, pessoa_id: int) -> dict | None: ...
+    def search_pessoas(self, nome: str) -> list[dict]: ...
+
+
+@dataclass
+class HearingDetail:
+    """Uma audiência, com o que o síndico precisa saber (vai no "Ver detalhes")."""
+    agenda_id: int                    # item principal (a audiência)
+    etapa_id: int                     # etapa "Comunicar cliente" que disparou o aviso
+    tipo: str
+    hora: str | None                  # "HH:MM"; None quando a agenda está com 00:00
+    processo_id: int | None
+    numero_processo: str | None
+    unidade: str | None               # "detalhes da pasta" do processo
+    parte_contraria: str | None
+    vara: str | None
+    local: str | None
+
+
+@dataclass
+class Recipient:
+    phone: str
+    name: str | None
+    source: str                       # "sindico" | "condominio"
+
+
+@dataclass
+class PlannedNotice:
+    condo_id: int
+    condo_name: str
+    hearing_date: datetime.date
+    send_on: datetime.date
+    hearings: list[HearingDetail] = field(default_factory=list)
+    recipient: Recipient | None = None
+    skip_reason: str | None = None
+
+    @property
+    def template_params(self) -> list[str]:
+        return [self.condo_name, self.hearing_date.strftime("%d/%m/%Y"), str(len(self.hearings))]
+
+
+@dataclass
+class EnqueueSummary:
+    queued: int = 0
+    already_queued: int = 0
+    skipped: int = 0
+
+
+# ── Funções puras ─────────────────────────────────────────────────────────────
+
+def normalize_name(name: str | None) -> str:
+    """Maiúsculas, sem acento e com espaços simples — para comparar nomes."""
+    text = unicodedata.normalize("NFKD", name or "")
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", text).strip().upper()
+
+
+def is_condominium(pessoa: dict) -> bool:
+    return "CONDOMINIO" in normalize_name(pessoa.get("nome"))
+
+
+def extract_responsible_names(pessoas_vinculada: str | None) -> list[str]:
+    """
+    Nomes de síndico/representante no texto de "pessoas vinculadas".
+
+    A API devolve esse campo só como texto, por exemplo:
+      "JOAO CARLOS PEREIRA SOUZA (síndico)"
+      "ADMINISTRADORA EXEMPLO LTDA – CARLOS EDUARDO NUNES (síndico)"
+      "CARLOS EDUARDO NUNES (representante legal – Administradora Exemplo)"
+    """
+    names: list[str] = []
+    for entry in re.split(r"[;\n]", pessoas_vinculada or ""):
+        match = re.match(r"\s*(?P<name>[^(]+?)\s*\((?P<role>[^)]*)\)", entry)
+        if not match or not any(r in normalize_name(match["role"]) for r in _RESPONSIBLE_ROLES):
+            continue
+        # "EMPRESA – PESSOA": o responsável é a pessoa, depois do último travessão
+        name = re.split(r"\s+[–—-]\s+", match["name"])[-1].strip()
+        if name:
+            names.append(name)
+    return names
+
+
+def format_hour(hora: str | None) -> str | None:
+    if not hora or hora.startswith("00:00"):
+        return None
+    return hora[:5]
+
+
+# ── Coleta (EasyJur → PlannedNotice) ──────────────────────────────────────────
+
+class HearingNoticePlanner:
+    """Monta os avisos devidos hoje. Só lê do EasyJur; não grava nada."""
+
+    def __init__(self, easyjur: EasyJurReader):
+        self.ej = easyjur
+        self._pessoas: dict[int, dict | None] = {}
+        self._recipients: dict[int, Recipient | None] = {}
+
+    def plan(self, today: datetime.date) -> list[PlannedNotice]:
+        steps: list[dict] = []
+        for step_id in COMMUNICATE_STEPS:
+            steps += self.ej.list_agenda(
+                subprazo=step_id,
+                status="A",                           # concluída/cancelada: não avisa
+                data_interna_inicio=(today - datetime.timedelta(days=CATCH_UP_DAYS)).isoformat(),
+                data_interna_fim=(today + datetime.timedelta(days=LOOKAHEAD_DAYS)).isoformat(),
+            )
+
+        groups: dict[tuple[int, datetime.date], PlannedNotice] = {}
+        items_by_group: dict[tuple[int, datetime.date], list[tuple[dict, dict]]] = {}
+        seen_hearings: set[int] = set()
+        for step in steps:
+            # A etapa já traz o cliente: descarta não-condomínios antes de buscar a audiência
+            step_client = self._pessoa(step["cliente"]) if step.get("cliente") else None
+            if step_client is None or not is_condominium(step_client):
+                continue
+            hearing = self.ej.get_agenda(step["id_principal"]) if step.get("id_principal") else None
+            if hearing is None or hearing.get("status") != "A" or not hearing.get("cliente"):
+                continue
+            if hearing["id"] in seen_hearings:
+                continue                              # duas etapas abertas na mesma audiência
+            try:
+                hearing_date = datetime.date.fromisoformat(hearing["data"])
+                step_date = datetime.date.fromisoformat(step["data"])
+            except (KeyError, TypeError, ValueError):
+                logger.warning(f"[Audiências] Agenda {hearing.get('id')} sem data válida; ignorada.")
+                continue
+            if hearing_date <= today:
+                continue                              # audiência já aconteceu (ou é hoje)
+
+            condo = self._pessoa(hearing["cliente"])
+            if condo is None or not is_condominium(condo):
+                continue                              # cliente não é condomínio: fora do escopo
+
+            seen_hearings.add(hearing["id"])
+            key = (hearing["cliente"], hearing_date)
+            notice = groups.get(key)
+            if notice is None:
+                notice = groups[key] = PlannedNotice(
+                    condo_id=hearing["cliente"],
+                    condo_name=condo.get("nome") or hearing.get("nome_cliente") or "",
+                    hearing_date=hearing_date,
+                    send_on=step_date,
+                )
+            notice.send_on = min(notice.send_on, step_date)
+            items_by_group.setdefault(key, []).append((hearing, step))
+
+        # O aviso sai quando a PRIMEIRA etapa do grupo vence, já com todas as audiências
+        planned = sorted(
+            (n for n in groups.values() if n.send_on <= today),
+            key=lambda n: (n.hearing_date, n.condo_name),
+        )
+        for notice in planned:
+            # Processos só são buscados para os avisos devidos (economiza cota da API)
+            pairs = items_by_group[(notice.condo_id, notice.hearing_date)]
+            notice.hearings = [self._detail(h, st) for h, st in pairs]
+            notice.hearings.sort(key=lambda h: (h.hora or "99:99", h.agenda_id))
+            notice.recipient = self._recipient(notice.condo_id)
+            if notice.recipient is None:
+                notice.skip_reason = "sem celular do síndico nem do condomínio no EasyJur"
+        return planned
+
+    # ── internos ──────────────────────────────────────────────────────────────
+
+    def _pessoa(self, pessoa_id: int) -> dict | None:
+        if pessoa_id not in self._pessoas:
+            self._pessoas[pessoa_id] = self.ej.get_pessoa(pessoa_id)
+        return self._pessoas[pessoa_id]
+
+    def _detail(self, item: dict, step: dict) -> HearingDetail:
+        processo = self.ej.get_processo(item["processo"]) if item.get("processo") else None
+        processo = processo or {}
+        return HearingDetail(
+            agenda_id=item["id"],
+            etapa_id=step["id"],
+            tipo=HEARING_KIND_LABEL.get(item.get("subtipo"), "Audiência"),
+            hora=format_hour(item.get("hora_inicio")),
+            processo_id=item.get("processo"),
+            numero_processo=processo.get("numero") or None,
+            unidade=(processo.get("detalhes_pasta") or "").strip() or None,
+            parte_contraria=processo.get("nome_contrario") or item.get("nome_contrario") or None,
+            vara=processo.get("vara") or None,
+            local=(item.get("local") or "").strip() or None,
+        )
+
+    def _recipient(self, condo_id: int) -> Recipient | None:
+        if condo_id in self._recipients:
+            return self._recipients[condo_id]
+        condo = self._pessoa(condo_id) or {}
+        names = extract_responsible_names(condo.get("pessoas_vinculada"))
+
+        recipient: Recipient | None = None
+        for name in names:
+            target = normalize_name(name)
+            # A busca do EasyJur diferencia acento ("CONCEICAO" não acha "CONCEIÇÃO"): busca pelos
+            # dois primeiros nomes e compara o nome completo sem acento aqui.
+            query = " ".join(name.split()[:2])
+            matches = [p for p in self.ej.search_pessoas(query) if normalize_name(p.get("nome")) == target]
+            if len(matches) != 1:
+                if len(matches) > 1:
+                    logger.warning(f"[Audiências] Síndico '{name}' tem {len(matches)} cadastros; ignorando.")
+                continue
+            phone = _normalize_phone(matches[0].get("celular") or "")
+            if phone:
+                recipient = Recipient(phone=phone, name=matches[0].get("nome"), source="sindico")
+                break
+
+        if recipient is None:
+            phone = _normalize_phone(condo.get("celular") or "")
+            if phone:
+                name = names[0] if names else (condo.get("contato") or None)
+                recipient = Recipient(phone=phone, name=name, source="condominio")
+
+        self._recipients[condo_id] = recipient
+        return recipient
+
+
+# ── Gravação (PlannedNotice → hearing_notices + outbox) ───────────────────────
+
+def enqueue_notices(
+    db: Session, planned: list[PlannedNotice], *, now: datetime.datetime | None = None
+) -> EnqueueSummary:
+    """
+    Grava cada aviso e enfileira o template no outbox, numa transação (commit no fim).
+
+    Idempotente: um aviso já enfileirado para (condomínio, data) não é refeito.
+    Um aviso `skipped` é reavaliado e enfileirado se agora houver contato.
+    """
+    now = now or datetime.datetime.now()
+    summary = EnqueueSummary()
+
+    for p in planned:
+        notice = notices_repo.get_by_condo_and_date(db, p.condo_id, p.hearing_date)
+        if notice is not None and notice.status == HearingNoticeStatus.QUEUED:
+            summary.already_queued += 1
+            if len(notice.hearings or []) != len(p.hearings):
+                logger.warning(
+                    f"[Audiências] {p.condo_name} {p.hearing_date:%d/%m}: já avisado com "
+                    f"{len(notice.hearings)} audiência(s), agora há {len(p.hearings)}. Não reenviado."
+                )
+            continue
+
+        if notice is None:
+            notice = notices_repo.add(db, HearingNotice(
+                condo_id=p.condo_id,
+                condo_name=p.condo_name,
+                hearing_date=p.hearing_date,
+                send_on=p.send_on,
+                status=HearingNoticeStatus.SKIPPED,
+                hearings=[],
+                created_at=now,
+                updated_at=now,
+            ))
+
+        notice.condo_name = p.condo_name
+        notice.send_on = p.send_on
+        notice.hearings = [asdict(h) for h in p.hearings]
+        notice.updated_at = now
+
+        if p.recipient is None:
+            notice.status = HearingNoticeStatus.SKIPPED
+            notice.skip_reason = p.skip_reason
+            summary.skipped += 1
+            logger.warning(f"[Audiências] {p.condo_name} {p.hearing_date:%d/%m}: NÃO avisado — {p.skip_reason}.")
+            continue
+
+        message = outbox_repo.enqueue_template(
+            db,
+            recipient=p.recipient.phone,
+            template_name=TEMPLATE_NAME,
+            language=TEMPLATE_LANGUAGE,
+            params=p.template_params,
+            dedupe_key=f"{REF_TYPE}:{p.condo_id}:{p.hearing_date.isoformat()}",
+            ref_type=REF_TYPE,
+            ref_id=str(notice.id),
+            now=now,
+        )
+        notice.status = HearingNoticeStatus.QUEUED
+        notice.skip_reason = None
+        notice.recipient = p.recipient.phone
+        notice.recipient_name = p.recipient.name
+        notice.recipient_source = p.recipient.source
+        notice.outbox_message_id = message.id if message else None
+        summary.queued += 1
+        logger.info(
+            f"[Audiências] {p.condo_name} {p.hearing_date:%d/%m}: {len(p.hearings)} audiência(s) "
+            f"→ {p.recipient.name or '?'} ({p.recipient.source})."
+        )
+
+    db.commit()
+    return summary
+
+
+def format_plan(planned: list[PlannedNotice]) -> str:
+    """Relatório legível do que seria enviado (usado no --dry-run)."""
+    if not planned:
+        return "Nenhum aviso de audiência devido hoje."
+    lines: list[str] = []
+    for p in planned:
+        head = f"{p.hearing_date:%d/%m/%Y} | {p.condo_name} | {len(p.hearings)} audiência(s) | aviso em {p.send_on:%d/%m}"
+        if p.recipient:
+            head += f" → {p.recipient.name or '?'} +{p.recipient.phone} ({p.recipient.source})"
+        else:
+            head += f" → NÃO SERÁ AVISADO: {p.skip_reason}"
+        lines.append(head)
+        for h in p.hearings:
+            lines.append(
+                f"    {h.hora or '--:--'} {h.tipo} | {h.numero_processo or 's/ nº'} | "
+                f"{h.unidade or 's/ unidade'} | x {h.parte_contraria or '?'} | {h.vara or ''}"
+            )
+    return "\n".join(lines)
