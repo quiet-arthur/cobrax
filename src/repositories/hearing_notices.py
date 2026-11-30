@@ -11,11 +11,13 @@ from sqlalchemy.orm import Session
 from src.domain.models import HearingNotice
 
 
-def get_by_condo_and_date(db: Session, condo_id: int, hearing_date: datetime.date) -> HearingNotice | None:
+def list_by_condo_and_date(db: Session, condo_id: int, hearing_date: datetime.date) -> list[HearingNotice]:
+    """Avisos já gravados do condomínio para a data (pode haver mais de um: etapas em dias diferentes)."""
     return (
         db.query(HearingNotice)
         .filter(HearingNotice.condo_id == condo_id, HearingNotice.hearing_date == hearing_date)
-        .one_or_none()
+        .order_by(HearingNotice.id)
+        .all()
     )
 
 
