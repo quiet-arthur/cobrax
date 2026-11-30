@@ -29,8 +29,8 @@ BUTTON_DETAILS: str = "VER DETALHES"
 BUTTON_TALK: str = "FALAR COM O ESCRITORIO"
 
 TALK_REPLY: str = (
-    "Recebemos sua mensagem! Um membro da equipe da L.R Advocacia vai retornar "
-    "o contato em breve. Obrigado!"
+    "Recebemos sua mensagem!\n\n"
+    "Um membro do escritório L.R Advocacia vai retornar o contato em breve. Obrigado!"
 )
 
 # Limite da Cloud API para texto é 4096 caracteres; deixa folga
