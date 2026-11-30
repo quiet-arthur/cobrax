@@ -78,7 +78,8 @@ def test_ver_detalhes_envia_a_lista_da_foto(db, summary_sent):
     assert summary.buttons_handled == 1
     [reply] = replies(db)
     assert reply.recipient == SINDICO
-    assert "*Audiências de 14/12/2026*" in reply.text
+    assert reply.text.startswith("*Audiências de 14/12/2026*\n\n*1) 13:00 – Conciliação*\n\nProcesso:")
+    assert "CONDOMINIO" not in reply.text                            # o resumo já diz qual é
     assert "0000002-22.2025.8.12.0001" in reply.text and "Unidade: Casa 99" in reply.text
     assert "Horário a confirmar" in reply.text                       # hora 00:00 na agenda
     assert reply.text.index("CICLANO SOUZA") < reply.text.index("BELTRANO")  # ordem do resumo
@@ -103,7 +104,7 @@ def test_botao_desconhecido_nao_responde(db, summary_sent):
 
 def test_lista_longa_e_quebrada_em_partes():
     many = [dict(HEARINGS[0], agenda_id=i, parte_contraria="X" * 150) for i in range(40)]
-    parts = format_details("COND", datetime.date(2026, 12, 14), many)
+    parts = format_details(datetime.date(2026, 12, 14), many)
     assert len(parts) > 1
     assert all(len(p) <= MAX_TEXT_CHARS for p in parts)
     assert parts[-1].endswith("L.R Advocacia")
