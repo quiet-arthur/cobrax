@@ -258,6 +258,36 @@ class TestEnqueue:
         assert (summary.queued, summary.already_queued) == (0, 2)
         assert db.query(OutboxMessage).count() == 2
 
+    def test_etapas_do_mesmo_dia_saem_num_unico_resumo(self, db, ej):
+        # JARDIM: audiências 1 e 2 em 14/12, ambas com etapa vencendo hoje
+        enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+
+        notices = db.query(HearingNotice).filter_by(condo_id=JARDIM).all()
+        assert len(notices) == 1
+        assert sorted(h["agenda_id"] for h in notices[0].hearings) == [1, 2]
+        msgs = db.query(OutboxMessage).filter_by(recipient="5567900001111").all()
+        assert len(msgs) == 1 and msgs[0].params[2] == "2"
+
+    def test_etapa_atrasada_e_a_do_dia_se_juntam_no_mesmo_resumo(self, db, ej):
+        # Servidor fora do ar ontem: a etapa de ontem e a de hoje saem juntas
+        ej.steps.append(step(114, 14, JARDIM, "2026-12-09"))
+        ej.hearings[14] = hearing(14, JARDIM, "2026-12-14", hora="09:00")
+
+        enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+
+        [notice] = db.query(HearingNotice).filter_by(condo_id=JARDIM).all()
+        assert sorted(h["agenda_id"] for h in notice.hearings) == [1, 2, 14]
+        assert notice.send_on == datetime.date(2026, 12, 9)
+
+    def test_mesmo_condominio_em_datas_diferentes_gera_um_resumo_por_data(self, db, ej):
+        ej.hearings[3]["data"] = "2026-12-15"
+        ej.steps[2]["data"] = "2026-12-10"            # etapa da audiência 3 também vence hoje
+
+        enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+
+        dates = sorted(n.hearing_date.isoformat() for n in db.query(HearingNotice).filter_by(condo_id=JARDIM))
+        assert dates == ["2026-12-14", "2026-12-15"]
+
     def test_etapa_do_dia_seguinte_gera_novo_aviso_so_com_o_que_falta(self, db, ej):
         enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
         tomorrow = TODAY + datetime.timedelta(days=1)
