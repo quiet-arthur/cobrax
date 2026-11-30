@@ -29,8 +29,8 @@ BUTTON_DETAILS: str = "VER DETALHES"
 BUTTON_TALK: str = "FALAR COM O ESCRITORIO"
 
 TALK_REPLY: str = (
-    "Recebemos sua mensagem! Um membro da equipe da L.R Advocacia vai retornar "
-    "o contato em breve. Obrigado!"
+    "Recebemos sua mensagem!\n\n"
+    "Um membro do escritório L.R Advocacia vai retornar o contato em breve. Obrigado!"
 )
 
 # Limite da Cloud API para texto é 4096 caracteres; deixa folga
@@ -50,15 +50,16 @@ def handle_hearing_button(db: Session, inbound: InboundMessage, original: Outbox
     if notice is None:
         logger.error(f"[Audiências] Aviso {original.ref_id} do outbox {original.id} não encontrado.")
         return
-    _reply(db, inbound, format_details(notice.condo_name, notice.hearing_date, notice.hearings), kind="details")
+    _reply(db, inbound, format_details(notice.hearing_date, notice.hearings), kind="details")
 
 
-def format_details(condo_name: str, hearing_date, hearings: list[dict]) -> list[str]:
+def format_details(hearing_date, hearings: list[dict]) -> list[str]:
     """Texto do "Ver detalhes", quebrado em partes se passar do limite da API."""
-    header = f"*Audiências de {hearing_date:%d/%m/%Y}*\n{condo_name}"
+    # O condomínio não é repetido: o resumo respondido já diz qual é
+    header = f"*Audiências de {hearing_date:%d/%m/%Y}*"
     blocks: list[str] = []
     for i, h in enumerate(hearings, start=1):
-        lines = [f"*{i}. {h.get('hora') or 'Horário a confirmar'} – {h.get('tipo') or 'Audiência'}*"]
+        lines = [f"*{i}) {h.get('hora') or 'Horário a confirmar'} – {h.get('tipo') or 'Audiência'}*", ""]
         if h.get("numero_processo"):
             lines.append(f"Processo: {h['numero_processo']}")
         if h.get("unidade"):

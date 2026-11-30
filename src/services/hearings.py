@@ -21,7 +21,10 @@ Regras (definidas com o escritório em 29/11/2026):
     pelo celular do PRÓPRIO cadastro dele (nome idêntico, sem ambiguidade);
     na falta, o celular do cadastro do condomínio; sem nenhum, o aviso fica
     registrado como `skipped` e é reavaliado na próxima execução.
-  - Um aviso por condomínio por data (idempotente: rodar de novo não reenvia).
+  - Cada audiência é avisada uma única vez (idempotente: rodar de novo não
+    reenvia). Audiências do mesmo condomínio e data cujas etapas vencem no
+    mesmo dia saem num só resumo; se vencem em dias diferentes, cada dia gera
+    o seu resumo, só com as audiências ainda não avisadas.
 """
 import datetime
 import logging
@@ -58,12 +61,10 @@ HEARING_KIND_LABEL: dict[int, str] = {
 }
 
 # Etapas vencidas há até N dias ainda são avisadas (servidor fora do ar num
-# dia, por ex.), desde que a audiência ainda não tenha acontecido.
+# dia, por ex.), desde que a audiência ainda não tenha acontecido. Etapas com
+# data futura NUNCA são lidas: cada audiência só é avisada no dia da própria
+# etapa, o que reduz o risco de avisar algo que o escritório ainda vai cancelar.
 CATCH_UP_DAYS: int = 7
-# Etapas abertas com data FUTURA também são lidas: se o condomínio tem outra
-# audiência na mesma data cuja etapa só vence depois, ela já entra no mesmo
-# resumo (senão ficaria de fora, pois só há um aviso por condomínio e data).
-LOOKAHEAD_DAYS: int = 21
 
 TEMPLATE_NAME: str = "aviso_audiencias_resumo_v1"
 TEMPLATE_LANGUAGE: str = "pt_BR"
@@ -119,7 +120,7 @@ class PlannedNotice:
 
     @property
     def template_params(self) -> list[str]:
-        return [self.condo_name, self.hearing_date.strftime("%d/%m/%Y"), str(len(self.hearings))]
+        return template_params(self.condo_name, self.hearing_date, len(self.hearings))
 
 
 @dataclass
@@ -130,6 +131,11 @@ class EnqueueSummary:
 
 
 # ── Funções puras ─────────────────────────────────────────────────────────────
+
+def template_params(condo_name: str, hearing_date: datetime.date, count: int) -> list[str]:
+    """{{1}} condomínio, {{2}} data, {{3}} quantidade de audiências."""
+    return [condo_name, hearing_date.strftime("%d/%m/%Y"), str(count)]
+
 
 def normalize_name(name: str | None) -> str:
     """Maiúsculas, sem acento e com espaços simples — para comparar nomes."""
@@ -186,7 +192,7 @@ class HearingNoticePlanner:
                 subprazo=step_id,
                 status="A",                           # concluída/cancelada: não avisa
                 data_interna_inicio=(today - datetime.timedelta(days=CATCH_UP_DAYS)).isoformat(),
-                data_interna_fim=(today + datetime.timedelta(days=LOOKAHEAD_DAYS)).isoformat(),
+                data_interna_fim=today.isoformat(),
             )
 
         groups: dict[tuple[int, datetime.date], PlannedNotice] = {}
@@ -228,13 +234,8 @@ class HearingNoticePlanner:
             notice.send_on = min(notice.send_on, step_date)
             items_by_group.setdefault(key, []).append((hearing, step))
 
-        # O aviso sai quando a PRIMEIRA etapa do grupo vence, já com todas as audiências
-        planned = sorted(
-            (n for n in groups.values() if n.send_on <= today),
-            key=lambda n: (n.hearing_date, n.condo_name),
-        )
+        planned = sorted(groups.values(), key=lambda n: (n.hearing_date, n.condo_name))
         for notice in planned:
-            # Processos só são buscados para os avisos devidos (economiza cota da API)
             pairs = items_by_group[(notice.condo_id, notice.hearing_date)]
             notice.hearings = [self._detail(h, st) for h, st in pairs]
             notice.hearings.sort(key=lambda h: (h.hora or "99:99", h.agenda_id))
@@ -306,23 +307,26 @@ def enqueue_notices(
     """
     Grava cada aviso e enfileira o template no outbox, numa transação (commit no fim).
 
-    Idempotente: um aviso já enfileirado para (condomínio, data) não é refeito.
-    Um aviso `skipped` é reavaliado e enfileirado se agora houver contato.
+    Idempotente por audiência: o que já saiu num aviso enfileirado para o mesmo
+    condomínio e data não entra de novo. Um aviso `skipped` é reaproveitado e
+    enfileirado se agora houver contato.
     """
     now = now or datetime.datetime.now()
     summary = EnqueueSummary()
 
     for p in planned:
-        notice = notices_repo.get_by_condo_and_date(db, p.condo_id, p.hearing_date)
-        if notice is not None and notice.status == HearingNoticeStatus.QUEUED:
+        existing = notices_repo.list_by_condo_and_date(db, p.condo_id, p.hearing_date)
+        already = {
+            h["agenda_id"]
+            for n in existing if n.status == HearingNoticeStatus.QUEUED
+            for h in (n.hearings or [])
+        }
+        pending = [h for h in p.hearings if h.agenda_id not in already]
+        if not pending:
             summary.already_queued += 1
-            if len(notice.hearings or []) != len(p.hearings):
-                logger.warning(
-                    f"[Audiências] {p.condo_name} {p.hearing_date:%d/%m}: já avisado com "
-                    f"{len(notice.hearings)} audiência(s), agora há {len(p.hearings)}. Não reenviado."
-                )
             continue
 
+        notice = next((n for n in existing if n.status == HearingNoticeStatus.SKIPPED), None)
         if notice is None:
             notice = notices_repo.add(db, HearingNotice(
                 condo_id=p.condo_id,
@@ -337,7 +341,7 @@ def enqueue_notices(
 
         notice.condo_name = p.condo_name
         notice.send_on = p.send_on
-        notice.hearings = [asdict(h) for h in p.hearings]
+        notice.hearings = [asdict(h) for h in pending]
         notice.updated_at = now
 
         if p.recipient is None:
@@ -352,8 +356,8 @@ def enqueue_notices(
             recipient=p.recipient.phone,
             template_name=TEMPLATE_NAME,
             language=TEMPLATE_LANGUAGE,
-            params=p.template_params,
-            dedupe_key=f"{REF_TYPE}:{p.condo_id}:{p.hearing_date.isoformat()}",
+            params=template_params(p.condo_name, p.hearing_date, len(pending)),
+            dedupe_key=f"{REF_TYPE}:{notice.id}",
             ref_type=REF_TYPE,
             ref_id=str(notice.id),
             now=now,
@@ -366,7 +370,7 @@ def enqueue_notices(
         notice.outbox_message_id = message.id if message else None
         summary.queued += 1
         logger.info(
-            f"[Audiências] {p.condo_name} {p.hearing_date:%d/%m}: {len(p.hearings)} audiência(s) "
+            f"[Audiências] {p.condo_name} {p.hearing_date:%d/%m}: {len(pending)} audiência(s) "
             f"→ {p.recipient.name or '?'} ({p.recipient.source})."
         )
 

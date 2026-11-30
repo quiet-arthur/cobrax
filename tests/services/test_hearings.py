@@ -6,7 +6,7 @@ O EasyJur é substituído por um FakeEasyJur que aplica os mesmos filtros da API
 é testado em tests/adapters/test_easyjur_client.py. Banco em memória.
 
 Regra testada: só é avisada a audiência que tem a etapa "Comunicar cliente"
-ABERTA; o aviso sai quando a primeira etapa do grupo (condomínio + data) vence.
+ABERTA e com data até hoje; etapas futuras só contam no próprio dia.
 "Hoje" = qui 10/12/2026.
 """
 import datetime
@@ -198,10 +198,11 @@ class TestPlanner:
         assert (h.parte_contraria, h.hora, h.tipo) == ("BELTRANO DA SILVA", "14:30", "Conciliação")
         assert next(h for h in jardim.hearings if h.agenda_id == 2).unidade is None
 
-    def test_grupo_sai_na_primeira_etapa_e_leva_as_futuras(self, ej):
+    def test_etapa_futura_nao_entra_antes_do_seu_dia(self, ej):
         bosque = by_condo(HearingNoticePlanner(ej).plan(TODAY))[BOSQUE]
-        assert sorted(h.agenda_id for h in bosque.hearings) == [6, 7]
-        assert bosque.send_on == TODAY
+        assert [h.agenda_id for h in bosque.hearings] == [7]        # a 6 só vence amanhã
+        assert BOSQUE not in {q.get("cliente") for q in ej.agenda_queries}
+        assert all(q["data_interna_fim"] == TODAY.isoformat() for q in ej.agenda_queries)
 
     def test_processo_so_e_buscado_para_avisos_devidos(self, ej):
         ej.hearings[3]["processo"] = 999                  # audiência do dia 16 (etapa não venceu)
@@ -256,6 +257,48 @@ class TestEnqueue:
         summary = enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
         assert (summary.queued, summary.already_queued) == (0, 2)
         assert db.query(OutboxMessage).count() == 2
+
+    def test_etapas_do_mesmo_dia_saem_num_unico_resumo(self, db, ej):
+        # JARDIM: audiências 1 e 2 em 14/12, ambas com etapa vencendo hoje
+        enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+
+        notices = db.query(HearingNotice).filter_by(condo_id=JARDIM).all()
+        assert len(notices) == 1
+        assert sorted(h["agenda_id"] for h in notices[0].hearings) == [1, 2]
+        msgs = db.query(OutboxMessage).filter_by(recipient="5567900001111").all()
+        assert len(msgs) == 1 and msgs[0].params[2] == "2"
+
+    def test_etapa_atrasada_e_a_do_dia_se_juntam_no_mesmo_resumo(self, db, ej):
+        # Servidor fora do ar ontem: a etapa de ontem e a de hoje saem juntas
+        ej.steps.append(step(114, 14, JARDIM, "2026-12-09"))
+        ej.hearings[14] = hearing(14, JARDIM, "2026-12-14", hora="09:00")
+
+        enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+
+        [notice] = db.query(HearingNotice).filter_by(condo_id=JARDIM).all()
+        assert sorted(h["agenda_id"] for h in notice.hearings) == [1, 2, 14]
+        assert notice.send_on == datetime.date(2026, 12, 9)
+
+    def test_mesmo_condominio_em_datas_diferentes_gera_um_resumo_por_data(self, db, ej):
+        ej.hearings[3]["data"] = "2026-12-15"
+        ej.steps[2]["data"] = "2026-12-10"            # etapa da audiência 3 também vence hoje
+
+        enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+
+        dates = sorted(n.hearing_date.isoformat() for n in db.query(HearingNotice).filter_by(condo_id=JARDIM))
+        assert dates == ["2026-12-14", "2026-12-15"]
+
+    def test_etapa_do_dia_seguinte_gera_novo_aviso_so_com_o_que_falta(self, db, ej):
+        enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+        tomorrow = TODAY + datetime.timedelta(days=1)
+
+        summary = enqueue_notices(db, HearingNoticePlanner(ej).plan(tomorrow), now=NOW)
+
+        assert summary.queued == 1                                   # só o BOSQUE tem novidade
+        notices = db.query(HearingNotice).filter_by(condo_id=BOSQUE).order_by(HearingNotice.id).all()
+        assert [[h["agenda_id"] for h in n.hearings] for n in notices] == [[7], [6]]
+        second = db.get(OutboxMessage, notices[1].outbox_message_id)
+        assert second.params[2] == "1"                               # conta só a audiência nova
 
     def test_skipped_vira_queued_quando_o_contato_aparece(self, db, ej):
         enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
