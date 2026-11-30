@@ -1,0 +1,11 @@
+[Unit]
+Description=Cobrax - avisos de audiência, dias úteis às 08:00
+
+[Timer]
+# Horário de Campo Grande (timezone do servidor). Persistent: se o servidor
+# estava desligado às 08:00, roda assim que voltar.
+OnCalendar=Mon..Fri *-*-* 08:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

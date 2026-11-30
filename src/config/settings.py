@@ -94,3 +94,13 @@ CLOUD_API_CONFIG = {
 }
 
 # ===========================
+# ====== EASYJUR (agenda de audiências) ======
+# Token: app.easyjur.com → Minha Assinatura → Integração → Chaves de API.
+# Basta acesso de LEITURA aos módulos Agenda, Processos e Pessoas.
+
+EASYJUR_CONFIG = {
+    "api_token": os.getenv("EASYJUR_API_TOKEN", ""),
+    "base_url":  os.getenv("EASYJUR_API_URL", "https://api.easyjur.com/api/v1"),
+}
+
+# ===========================

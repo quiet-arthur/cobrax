@@ -1,0 +1,269 @@
+"""
+Testes do aviso de audiências ao síndico (src/services/hearings.py).
+
+O EasyJur é substituído por um FakeEasyJur que aplica os mesmos filtros da API
+(subprazo, status, intervalo de data) sobre dados fixos. O HTTP do cliente real
+é testado em tests/adapters/test_easyjur_client.py. Banco em memória.
+
+Regra testada: só é avisada a audiência que tem a etapa "Comunicar cliente"
+ABERTA; o aviso sai quando a primeira etapa do grupo (condomínio + data) vence.
+"Hoje" = qui 10/12/2026.
+"""
+import datetime
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from src.domain.models import Base, HearingNotice, HearingNoticeStatus, OutboxMessage
+from src.services.hearings import (
+    REF_TYPE,
+    STEP_COMUNICAR_CONCILIACAO as CONC,
+    STEP_COMUNICAR_INSTRUCAO as INST,
+    TEMPLATE_NAME,
+    WORKFLOW_CONCILIACAO,
+    WORKFLOW_INSTRUCAO,
+    HearingNoticePlanner,
+    enqueue_notices,
+    extract_responsible_names,
+    format_plan,
+    normalize_name,
+)
+
+
+TODAY = datetime.date(2026, 12, 10)
+NOW = datetime.datetime(2026, 12, 10, 8, 0)
+
+JARDIM, SEM_CONTATO, PESSOA_FISICA, BOSQUE = 1, 2, 3, 4
+
+
+def hearing(id_, cliente, data, subtipo=WORKFLOW_CONCILIACAO, hora="00:00", processo=None, status="A"):
+    return {"id": id_, "cliente": cliente, "data": data, "subtipo": subtipo, "hora_inicio": hora,
+            "processo": processo, "status": status, "id_principal": 0, "local": ""}
+
+
+def step(id_, principal, cliente, data, subprazo=CONC, status="A"):
+    return {"id": id_, "id_principal": principal, "cliente": cliente, "data": data,
+            "id_subprazo": subprazo, "status": status}
+
+
+class FakeEasyJur:
+    def __init__(self):
+        self.pessoas = {
+            JARDIM: {"id": JARDIM, "nome": "CONDOMINIO RESIDENCIAL JARDIM TESTE",
+                      "celular": "(67) 90000-1000",
+                      "pessoas_vinculada": "JOAO CARLOS PEREIRA SOUZA (síndico)"},
+            SEM_CONTATO: {"id": SEM_CONTATO, "nome": "CONDOMINIO RESIDENCIAL SEM CONTATO", "celular": "",
+                      "pessoas_vinculada": ""},
+            PESSOA_FISICA: {"id": PESSOA_FISICA, "nome": "FULANA DE TAL", "celular": "(67) 90000-3000"},
+            BOSQUE: {"id": BOSQUE, "nome": "CONDOMÍNIO RESIDENCIAL BOSQUE TESTE", "celular": "(67) 90000-2000",
+                     "pessoas_vinculada": "ANA PAULA MENDES (síndico profissional)"},
+        }
+        self.search_results = {
+            "JOAO CARLOS": [
+                {"id": 10, "nome": "JOÃO CARLOS PEREIRA SOUZA", "celular": "(67) 90000-1111"},
+                {"id": 11, "nome": "JOAO CARLOS PEREIRA SOUZA ME", "celular": "(67) 3333-3333"},
+            ],
+            # dois cadastros com o mesmo nome: ambíguo → usa o celular do condomínio
+            "ANA PAULA": [
+                {"id": 20, "nome": "ANA PAULA MENDES", "celular": "(67) 90000-0001"},
+                {"id": 21, "nome": "Ana Paula Mendes", "celular": "(67) 90000-0002"},
+            ],
+        }
+        self.processos = {
+            100: {"numero": "0000001-11.2026.8.12.0001", "detalhes_pasta": "Casa 99",
+                  "nome_contrario": "BELTRANO DA SILVA", "vara": "7ª VARA DO JUIZADO"},
+            101: {"numero": "0000002-22.2025.8.12.0001", "detalhes_pasta": "",
+                  "nome_contrario": "CICLANO SOUZA", "vara": "11ª VARA CIVEL"},
+        }
+        hearings = [
+            hearing(1, JARDIM, "2026-12-14", hora="14:30", processo=100),
+            hearing(2, JARDIM, "2026-12-14", hora="13:00", processo=101),
+            hearing(3, JARDIM, "2026-12-16", hora="13:00"),
+            hearing(9, JARDIM, "2026-12-14", hora="10:00"),          # sem etapa: não entra
+            hearing(10, JARDIM, "2026-12-14", hora="11:00"),         # etapa concluída
+            hearing(11, JARDIM, "2026-12-14", hora="12:00"),         # etapa cancelada
+            hearing(12, JARDIM, "2026-12-14", status="S"),           # audiência cancelada
+            hearing(13, JARDIM, "2026-12-09"),                       # já passou
+            hearing(4, SEM_CONTATO, "2026-12-14", hora="15:00"),          # sem contato
+            hearing(5, PESSOA_FISICA, "2026-12-14", hora="14:40"),        # não é condomínio
+            hearing(6, BOSQUE, "2026-12-15", hora="14:15"),           # etapa só vence sex 11...
+            hearing(7, BOSQUE, "2026-12-15", WORKFLOW_INSTRUCAO, "16:00"),  # ...mas esta vence hoje
+        ]
+        self.hearings = {h["id"]: h for h in hearings}
+        self.steps = [
+            step(101, 1, JARDIM, "2026-12-10"),
+            step(102, 2, JARDIM, "2026-12-10"),
+            step(103, 3, JARDIM, "2026-12-14"),                      # ainda não venceu
+            step(110, 10, JARDIM, "2026-12-10", status="C"),
+            step(111, 11, JARDIM, "2026-12-10", status="S"),
+            step(112, 12, JARDIM, "2026-12-10"),
+            step(113, 13, JARDIM, "2026-12-07"),
+            step(104, 4, SEM_CONTATO, "2026-12-10"),
+            step(105, 5, PESSOA_FISICA, "2026-12-10"),
+            step(106, 6, BOSQUE, "2026-12-11"),
+            step(107, 7, BOSQUE, "2026-12-10", subprazo=INST),
+        ]
+        self.agenda_queries: list[dict] = []
+        self.agenda_calls: list[int] = []
+        self.processo_calls: list[int] = []
+
+    def list_agenda(self, **f):
+        self.agenda_queries.append(f)
+        return [
+            s for s in self.steps
+            if s["id_subprazo"] == f["subprazo"] and s["status"] == f["status"]
+            and f["data_interna_inicio"] <= s["data"] <= f["data_interna_fim"]
+        ]
+
+    def get_agenda(self, agenda_id):
+        self.agenda_calls.append(agenda_id)
+        return self.hearings.get(agenda_id)
+
+    def get_processo(self, processo_id):
+        self.processo_calls.append(processo_id)
+        return self.processos.get(processo_id)
+
+    def get_pessoa(self, pessoa_id):
+        return self.pessoas.get(pessoa_id)
+
+    def search_pessoas(self, nome):
+        return self.search_results.get(nome, [])
+
+
+@pytest.fixture()
+def db() -> Session:
+    engine = create_engine("sqlite:///:memory:", echo=False)
+    Base.metadata.create_all(bind=engine)
+    session = sessionmaker(bind=engine)()
+    yield session
+    session.close()
+
+
+@pytest.fixture()
+def ej() -> FakeEasyJur:
+    return FakeEasyJur()
+
+
+def by_condo(planned):
+    return {p.condo_id: p for p in planned}
+
+
+# ── Funções puras ─────────────────────────────────────────────────────────────
+
+class TestPessoasVinculadas:
+    @pytest.mark.parametrize("texto, esperado", [
+        ("JOAO CARLOS PEREIRA SOUZA (síndico)", ["JOAO CARLOS PEREIRA SOUZA"]),
+        ("PEDRO HENRIQUE LIMA (síndico profissional)", ["PEDRO HENRIQUE LIMA"]),
+        ("MARIA APARECIDA SILVA E COSTA (síndica)", ["MARIA APARECIDA SILVA E COSTA"]),
+        ("ADMINISTRADORA EXEMPLO LTDA – CARLOS EDUARDO NUNES (síndico)", ["CARLOS EDUARDO NUNES"]),
+        ("CARLOS EDUARDO NUNES (representante legal – Administradora Exemplo)", ["CARLOS EDUARDO NUNES"]),
+        ("JOAO DA SILVA (zelador)", []),
+        ("", []),
+        (None, []),
+    ])
+    def test_extrai_responsavel(self, texto, esperado):
+        assert extract_responsible_names(texto) == esperado
+
+    def test_normalize_name_ignora_acento_e_caixa(self):
+        assert normalize_name("José  Conceição") == normalize_name("JOSE CONCEICAO")
+
+
+# ── Planejamento ──────────────────────────────────────────────────────────────
+
+class TestPlanner:
+    def test_consulta_as_duas_etapas_comunicar_abertas(self, ej):
+        HearingNoticePlanner(ej).plan(TODAY)
+        assert {q["subprazo"] for q in ej.agenda_queries} == {CONC, INST}
+        assert all(q["status"] == "A" for q in ej.agenda_queries)
+
+    def test_so_condominios_com_etapa_aberta_vencida(self, ej):
+        planned = HearingNoticePlanner(ej).plan(TODAY)
+        keys = {(p.condo_id, p.hearing_date.isoformat()) for p in planned}
+        assert keys == {(JARDIM, "2026-12-14"), (SEM_CONTATO, "2026-12-14"), (BOSQUE, "2026-12-15")}
+
+    def test_sem_etapa_concluida_cancelada_ou_audiencia_cancelada_nao_entra(self, ej):
+        jardim = by_condo(HearingNoticePlanner(ej).plan(TODAY))[JARDIM]
+        assert [h.agenda_id for h in jardim.hearings] == [2, 1]      # ordenado por hora
+        assert jardim.template_params == ["CONDOMINIO RESIDENCIAL JARDIM TESTE", "14/12/2026", "2"]
+
+    def test_nao_condominio_nem_busca_a_audiencia(self, ej):
+        HearingNoticePlanner(ej).plan(TODAY)
+        assert 5 not in ej.agenda_calls
+
+    def test_detalhes_vem_do_processo(self, ej):
+        jardim = by_condo(HearingNoticePlanner(ej).plan(TODAY))[JARDIM]
+        h = next(h for h in jardim.hearings if h.agenda_id == 1)
+        assert (h.etapa_id, h.numero_processo, h.unidade) == (101, "0000001-11.2026.8.12.0001", "Casa 99")
+        assert (h.parte_contraria, h.hora, h.tipo) == ("BELTRANO DA SILVA", "14:30", "Conciliação")
+        assert next(h for h in jardim.hearings if h.agenda_id == 2).unidade is None
+
+    def test_grupo_sai_na_primeira_etapa_e_leva_as_futuras(self, ej):
+        bosque = by_condo(HearingNoticePlanner(ej).plan(TODAY))[BOSQUE]
+        assert sorted(h.agenda_id for h in bosque.hearings) == [6, 7]
+        assert bosque.send_on == TODAY
+
+    def test_processo_so_e_buscado_para_avisos_devidos(self, ej):
+        ej.hearings[3]["processo"] = 999                  # audiência do dia 16 (etapa não venceu)
+        HearingNoticePlanner(ej).plan(TODAY)
+        assert 999 not in ej.processo_calls
+
+    def test_destinatario_e_o_cadastro_do_sindico(self, ej):
+        r = by_condo(HearingNoticePlanner(ej).plan(TODAY))[JARDIM].recipient
+        assert (r.phone, r.source, r.name) == ("5567900001111", "sindico", "JOÃO CARLOS PEREIRA SOUZA")
+
+    def test_sindico_ambiguo_cai_no_celular_do_condominio(self, ej):
+        r = by_condo(HearingNoticePlanner(ej).plan(TODAY))[BOSQUE].recipient
+        assert (r.phone, r.source) == ("5567900002000", "condominio")
+
+    def test_sem_contato_fica_sem_destinatario(self, ej):
+        sem_contato = by_condo(HearingNoticePlanner(ej).plan(TODAY))[SEM_CONTATO]
+        assert sem_contato.recipient is None
+        assert "sem celular" in sem_contato.skip_reason
+
+    def test_dry_run_lista_quem_nao_sera_avisado(self, ej):
+        text = format_plan(HearingNoticePlanner(ej).plan(TODAY))
+        assert "CONDOMINIO RESIDENCIAL SEM CONTATO" in text and "NÃO SERÁ AVISADO" in text
+        assert "+5567900001111" in text
+
+
+# ── Gravação ──────────────────────────────────────────────────────────────────
+
+class TestEnqueue:
+    def test_enfileira_template_e_grava_aviso(self, db, ej):
+        summary = enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+
+        assert (summary.queued, summary.skipped) == (2, 1)
+        msg = db.query(OutboxMessage).filter_by(recipient="5567900001111").one()
+        assert msg.template_name == TEMPLATE_NAME
+        assert msg.params == ["CONDOMINIO RESIDENCIAL JARDIM TESTE", "14/12/2026", "2"]
+        assert msg.ref_type == REF_TYPE
+
+        notice = db.get(HearingNotice, int(msg.ref_id))
+        assert notice.status == HearingNoticeStatus.QUEUED
+        assert notice.outbox_message_id == msg.id
+        assert [h["agenda_id"] for h in notice.hearings] == [2, 1]   # foto para o "Ver detalhes"
+
+    def test_sem_contato_registra_skipped_sem_outbox(self, db, ej):
+        enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+        sem_contato = db.query(HearingNotice).filter_by(condo_id=SEM_CONTATO).one()
+        assert sem_contato.status == HearingNoticeStatus.SKIPPED
+        assert sem_contato.outbox_message_id is None
+        assert db.query(OutboxMessage).count() == 2
+
+    def test_rodar_de_novo_nao_reenvia(self, db, ej):
+        enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+        summary = enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+        assert (summary.queued, summary.already_queued) == (0, 2)
+        assert db.query(OutboxMessage).count() == 2
+
+    def test_skipped_vira_queued_quando_o_contato_aparece(self, db, ej):
+        enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+        ej.pessoas[SEM_CONTATO]["celular"] = "(67) 98888-7777"
+
+        summary = enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+
+        assert summary.queued == 1
+        sem_contato = db.query(HearingNotice).filter_by(condo_id=SEM_CONTATO).one()
+        assert sem_contato.status == HearingNoticeStatus.QUEUED
+        assert sem_contato.recipient == "5567988887777"

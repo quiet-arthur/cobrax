@@ -14,9 +14,12 @@ Flags:
   --notify       : Envia notificações de verdade
   --send-outbox  : Só envia as mensagens pendentes do outbox (Cloud API), sem
                    sincronizar. É o que o agendador do servidor executa.
+  --hearings     : Enfileira os avisos de audiência devidos hoje (agenda do
+                   EasyJur → outbox). Com --dry-run, só lista quem receberia o quê.
   (sem flags)    : Sincroniza dados apenas, sem notificações
 """
 
+import datetime
 import json
 import logging
 import sys
@@ -27,9 +30,11 @@ from sqlalchemy.orm import Session
 
 from src.adapters.almah_scraper import AlmahSession
 from src.adapters.cloud_api_client import CloudAPIClient
+from src.adapters.easyjur_client import EasyJurClient, EasyJurError
 from src.adapters.evolution_client import EvolutionAPIClient
-from src.config.settings import CLOUD_API_CONFIG, EVOLUTION_CONFIG
+from src.config.settings import CLOUD_API_CONFIG, EASYJUR_CONFIG, EVOLUTION_CONFIG
 from src.repositories.database import Base, SessionLocal, engine
+from src.services.hearings import HearingNoticePlanner, enqueue_notices, format_plan
 from src.services.notifier import NotificationService
 from src.services.outbox_sender import OutboxSender, SendSummary
 from src.services.processor import sync_data
@@ -184,6 +189,29 @@ def send_outbox(db: Session) -> bool:
     return not summary.halted
 
 
+def run_hearings(db: Session, dry_run: bool = False, today: datetime.date | None = None) -> bool:
+    """Avisos de audiência: EasyJur → outbox. Retorna False em erro de configuração/API."""
+    if not EASYJUR_CONFIG["api_token"]:
+        logging.error("EASYJUR_API_TOKEN precisa estar no .env.")
+        return False
+    today = today or datetime.date.today()
+    try:
+        with EasyJurClient(EASYJUR_CONFIG["api_token"], base_url=EASYJUR_CONFIG["base_url"]) as ej:
+            planned = HearingNoticePlanner(ej).plan(today)
+    except EasyJurError as e:
+        logging.error(f"[Audiências] Falha ao consultar o EasyJur: {e}")
+        return False
+
+    if dry_run:
+        print(f"=== Avisos de audiência devidos em {today:%d/%m/%Y} [DRY-RUN, nada foi gravado] ===")
+        print(format_plan(planned))
+        return True
+
+    summary = enqueue_notices(db, planned)
+    logging.info(f"=== Avisos de audiência | {summary} ===")
+    return True
+
+
 def main() -> None:
     """Ponto de entrada principal do Cobrax."""
     # Init DB
@@ -195,6 +223,11 @@ def main() -> None:
         ok = send_outbox(db)
         db.close()
         # Código de saída ≠ 0 aparece como falha no systemd/cron do servidor
+        sys.exit(0 if ok else 1)
+
+    if "--hearings" in sys.argv:
+        ok = run_hearings(db, dry_run="--dry-run" in sys.argv)
+        db.close()
         sys.exit(0 if ok else 1)
 
     condos = load_condominios()

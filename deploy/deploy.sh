@@ -17,6 +17,8 @@ install -m 644 "$APP"/deploy/systemd/cobrax-*.service "$APP"/deploy/systemd/cobr
 install -m 644 "$APP"/deploy/Caddyfile /etc/caddy/Caddyfile
 systemctl daemon-reload
 systemctl enable --now cobrax-outbox.timer >/dev/null
+# cobrax-hearings.timer é instalado mas NÃO ligado aqui: os avisos reais só
+# começam quando alguém liga de propósito (systemctl enable --now cobrax-hearings.timer).
 systemctl enable cobrax-webhook.service >/dev/null
 systemctl restart cobrax-webhook.service
 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
