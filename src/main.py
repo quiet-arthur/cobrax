@@ -32,10 +32,15 @@ from src.adapters.almah_scraper import AlmahSession
 from src.adapters.cloud_api_client import CloudAPIClient
 from src.adapters.easyjur_client import EasyJurClient, EasyJurError
 from src.adapters.evolution_client import EvolutionAPIClient
-from src.config.settings import CLOUD_API_CONFIG, EASYJUR_CONFIG, EVOLUTION_CONFIG
+from src.config.settings import CLOUD_API_CONFIG, EASYJUR_CONFIG, EVOLUTION_CONFIG, HEARINGS_CONFIG
 from src.repositories.database import Base, SessionLocal, engine
-from src.services.hearings import HearingNoticePlanner, enqueue_notices, format_plan
-from src.services.notifier import NotificationService
+from src.services.hearings import (
+    HearingNoticePlanner,
+    enqueue_notices,
+    format_plan,
+    redirect_to_test_recipient,
+)
+from src.services.notifier import NotificationService, _normalize_phone
 from src.services.outbox_sender import OutboxSender, SendSummary
 from src.services.processor import sync_data
 
@@ -189,10 +194,41 @@ def send_outbox(db: Session) -> bool:
     return not summary.halted
 
 
-def run_hearings(db: Session, dry_run: bool = False, today: datetime.date | None = None) -> bool:
-    """Avisos de audiência: EasyJur → outbox. Retorna False em erro de configuração/API."""
+def run_hearings(
+    db: Session,
+    dry_run: bool = False,
+    today: datetime.date | None = None,
+    *,
+    test_recipient: str | None = None,
+    send_to_sindicos: bool | None = None,
+) -> bool:
+    """
+    Avisos de audiência: EasyJur → outbox. Retorna False em erro de configuração/API.
+
+    O destino vem de HEARINGS_CONFIG (os parâmetros existem para os testes):
+    número de teste definido → tudo vai para ele; senão só envia aos síndicos
+    com HEARINGS_SEND_TO_SINDICOS=sim. Sem nenhum dos dois, não enfileira nada.
+    """
     if not EASYJUR_CONFIG["api_token"]:
         logging.error("EASYJUR_API_TOKEN precisa estar no .env.")
+        return False
+    if test_recipient is None:
+        test_recipient = HEARINGS_CONFIG["test_recipient"]
+    if send_to_sindicos is None:
+        send_to_sindicos = HEARINGS_CONFIG["send_to_sindicos"]
+
+    test_phone: str | None = None
+    if test_recipient:
+        test_phone = _normalize_phone(test_recipient)
+        if not test_phone:
+            # Nunca "cair" para os síndicos por causa de um número de teste mal digitado
+            logging.error("HEARINGS_TEST_RECIPIENT inválido; nada foi enfileirado.")
+            return False
+    elif not send_to_sindicos and not dry_run:
+        logging.error(
+            "Destino dos avisos não configurado: defina HEARINGS_TEST_RECIPIENT (teste) "
+            "ou HEARINGS_SEND_TO_SINDICOS=sim (envio real). Nada foi enfileirado."
+        )
         return False
     today = today or datetime.date.today()
     try:
@@ -203,9 +239,20 @@ def run_hearings(db: Session, dry_run: bool = False, today: datetime.date | None
         return False
 
     if dry_run:
+        mode = f"MODO TESTE: tudo iria para +{test_phone}" if test_phone else (
+            "envio real aos síndicos" if send_to_sindicos else "destino NÃO configurado")
         print(f"=== Avisos de audiência devidos em {today:%d/%m/%Y} [DRY-RUN, nada foi gravado] ===")
-        print(format_plan(planned))
+        print(f"=== {mode} ===")
+        print(format_plan(planned))     # mostra quem receberia de verdade
         return True
+
+    if test_phone:
+        redirect_to_test_recipient(planned, test_phone)
+        logging.warning(f"[Audiências] MODO TESTE: {len(planned)} aviso(s) redirecionado(s) para o número de teste.")
+    else:
+        # A troca teste → real acontece no .env do servidor, fora do git: esta
+        # linha no journal é o registro de quando o envio real passou a valer.
+        logging.warning(f"[Audiências] MODO REAL: {len(planned)} aviso(s) para os síndicos.")
 
     summary = enqueue_notices(db, planned)
     logging.info(f"=== Avisos de audiência | {summary} ===")

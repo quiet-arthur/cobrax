@@ -19,6 +19,7 @@ from src.domain.models import Base, HearingNotice, HearingNoticeStatus, OutboxMe
 from src.services.hearings import (
     REF_TYPE,
     STEP_COMUNICAR_CONCILIACAO as CONC,
+    TEST_SOURCE,
     STEP_COMUNICAR_INSTRUCAO as INST,
     TEMPLATE_NAME,
     WORKFLOW_CONCILIACAO,
@@ -28,7 +29,9 @@ from src.services.hearings import (
     extract_responsible_names,
     format_plan,
     normalize_name,
+    redirect_to_test_recipient,
 )
+from src import main as cobrax_main
 
 
 TODAY = datetime.date(2026, 12, 10)
@@ -310,3 +313,101 @@ class TestEnqueue:
         sem_contato = db.query(HearingNotice).filter_by(condo_id=SEM_CONTATO).one()
         assert sem_contato.status == HearingNoticeStatus.QUEUED
         assert sem_contato.recipient == "5567988887777"
+
+
+# ── Modo de teste (tudo para um número só) ────────────────────────────────────
+
+TEST_PHONE = "5567900009999"
+
+
+def plan_test_mode(ej, day=TODAY):
+    planned = HearingNoticePlanner(ej).plan(day)
+    redirect_to_test_recipient(planned, TEST_PHONE)
+    return planned
+
+
+class TestModoTeste:
+    def test_todos_os_avisos_vao_para_o_numero_de_teste(self, db, ej):
+        summary = enqueue_notices(db, plan_test_mode(ej), now=NOW)
+
+        # inclusive o condomínio sem contato, que no modo real seria pulado
+        assert (summary.queued, summary.skipped) == (3, 0)
+        assert {m.recipient for m in db.query(OutboxMessage)} == {TEST_PHONE}
+        jardim = db.query(HearingNotice).filter_by(condo_id=JARDIM).one()
+        assert jardim.recipient_source == TEST_SOURCE
+        assert jardim.recipient_name == "[teste] seria: JOÃO CARLOS PEREIRA SOUZA (sindico)"
+        sem_contato = db.query(HearingNotice).filter_by(condo_id=SEM_CONTATO).one()
+        assert sem_contato.recipient_name.startswith("[teste] seria: ninguém:")
+
+    def test_rodar_de_novo_em_teste_nao_reenvia(self, db, ej):
+        enqueue_notices(db, plan_test_mode(ej), now=NOW)
+        summary = enqueue_notices(db, plan_test_mode(ej), now=NOW)
+        assert (summary.queued, summary.already_queued) == (0, 3)
+
+    def test_o_que_foi_so_para_teste_ainda_vai_ao_sindico_no_modo_real(self, db, ej):
+        enqueue_notices(db, plan_test_mode(ej), now=NOW)
+
+        summary = enqueue_notices(db, HearingNoticePlanner(ej).plan(TODAY), now=NOW)
+
+        assert (summary.queued, summary.skipped) == (2, 1)
+        real = db.query(OutboxMessage).filter(OutboxMessage.recipient != TEST_PHONE).all()
+        assert sorted(m.recipient for m in real) == ["5567900001111", "5567900002000"]
+
+
+class _FakeEasyJurClient:
+    """Substitui o EasyJurClient (context manager) de src.main pelo fake."""
+
+    def __init__(self, fake):
+        self.fake = fake
+        self.opened = 0
+
+    def __call__(self, *args, **kwargs):
+        self.opened += 1
+        return self
+
+    def __enter__(self):
+        return self.fake
+
+    def __exit__(self, *exc):
+        return False
+
+
+class TestRunHearingsDestino:
+    """Falha fechada: sem destino configurado, nada vai para síndico nenhum."""
+
+    @pytest.fixture()
+    def client(self, monkeypatch, ej):
+        fake = _FakeEasyJurClient(ej)
+        monkeypatch.setattr(cobrax_main, "EasyJurClient", fake)
+        monkeypatch.setitem(cobrax_main.EASYJUR_CONFIG, "api_token", "token-falso")
+        return fake
+
+    def test_sem_destino_configurado_nao_enfileira(self, db, client):
+        ok = cobrax_main.run_hearings(db, today=TODAY, test_recipient="", send_to_sindicos=False)
+        assert ok is False
+        assert client.opened == 0                     # nem consulta o EasyJur
+        assert db.query(OutboxMessage).count() == 0
+
+    def test_numero_de_teste_invalido_nao_cai_para_os_sindicos(self, db, client):
+        ok = cobrax_main.run_hearings(db, today=TODAY, test_recipient="123", send_to_sindicos=True)
+        assert ok is False
+        assert db.query(OutboxMessage).count() == 0
+
+    def test_numero_de_teste_tem_prioridade_sobre_o_envio_real(self, db, client):
+        ok = cobrax_main.run_hearings(
+            db, today=TODAY, test_recipient="(67) 90000-9999", send_to_sindicos=True,
+        )
+        assert ok is True
+        assert {m.recipient for m in db.query(OutboxMessage)} == {TEST_PHONE}
+
+    def test_modo_real_explicito_envia_aos_sindicos(self, db, client):
+        ok = cobrax_main.run_hearings(db, today=TODAY, test_recipient="", send_to_sindicos=True)
+        assert ok is True
+        assert TEST_PHONE not in {m.recipient for m in db.query(OutboxMessage)}
+        assert db.query(OutboxMessage).count() == 2
+
+    def test_dry_run_sem_destino_so_mostra_o_plano(self, db, client, capsys):
+        ok = cobrax_main.run_hearings(db, dry_run=True, today=TODAY, test_recipient="", send_to_sindicos=False)
+        assert ok is True
+        assert "destino NÃO configurado" in capsys.readouterr().out
+        assert db.query(OutboxMessage).count() == 0

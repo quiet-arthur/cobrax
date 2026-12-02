@@ -103,4 +103,14 @@ EASYJUR_CONFIG = {
     "base_url":  os.getenv("EASYJUR_API_URL", "https://api.easyjur.com/api/v1"),
 }
 
+# Destino dos avisos de audiência (falha fechada):
+#   HEARINGS_TEST_RECIPIENT=<celular>  → modo de teste: TODOS os avisos vão para
+#                                        esse número (tem prioridade sobre o resto)
+#   HEARINGS_SEND_TO_SINDICOS=sim      → modo real: avisos vão aos síndicos
+#   nenhum dos dois                    → --hearings recusa enfileirar (exit 1)
+HEARINGS_CONFIG = {
+    "test_recipient":   os.getenv("HEARINGS_TEST_RECIPIENT", "").strip(),
+    "send_to_sindicos": os.getenv("HEARINGS_SEND_TO_SINDICOS", "").strip().lower() == "sim",
+}
+
 # ===========================

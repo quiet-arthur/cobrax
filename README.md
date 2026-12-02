@@ -45,3 +45,31 @@ O sistema opera segmentando domínios limpos sem atrito de infraestrutura (`src/
    ```bash
    uv run pytest tests/ --cov=src --cov-report=term-missing
    ```
+
+## 📅 Avisos de audiência: modo teste → envio real
+
+O destino dos avisos é definido **só no `.env` do servidor** (nunca no repositório), e o padrão é não enviar nada:
+
+| `.env` | Resultado |
+|---|---|
+| `HEARINGS_TEST_RECIPIENT=<celular>` | **Modo teste:** todos os avisos vão para esse número; o síndico real fica anotado no aviso (`[teste] seria: ...`). Tem prioridade sobre a linha abaixo. |
+| `HEARINGS_SEND_TO_SINDICOS=sim` | **Modo real:** avisos vão aos síndicos. |
+| nenhum dos dois | `--hearings` não enfileira nada e sai com código 1. |
+
+Conferir antes de qualquer envio: `.venv/bin/python -m src.main --hearings --dry-run` (mostra o modo e quem receberia).
+
+### Ligar o envio real (e deixar rastro)
+
+1. No servidor: em `/opt/cobrax/.env`, remover `HEARINGS_TEST_RECIPIENT` e adicionar `HEARINGS_SEND_TO_SINDICOS=sim`.
+2. Rodar o `--dry-run` acima e conferir que diz "envio real aos síndicos".
+3. Marcar no git o commit em produção (vale como registro de quando e em qual versão o envio real começou):
+   ```bash
+   git tag -a audiencias-envio-real-AAAA-MM-DD <sha-em-producao> -m "Envio de avisos aos síndicos ligado"
+   git push origin audiencias-envio-real-AAAA-MM-DD
+   ```
+
+O que ficou registrado e onde consultar depois:
+- **Banco:** `hearing_notices.recipient_source` é `teste` nos avisos de teste e `sindico`/`condominio` nos reais. O primeiro aviso real é o momento da troca:
+  `SELECT MIN(created_at) FROM hearing_notices WHERE recipient_source != 'teste';`
+- **Logs:** cada execução grava `MODO TESTE` ou `MODO REAL` no journal (`journalctl -u cobrax-hearings`).
+- Avisos de teste e reais têm controle de duplicidade separado: uma audiência que só foi para o número de teste ainda é avisada ao síndico depois da troca, se a etapa "Comunicar cliente" tiver no máximo 7 dias.

@@ -66,6 +66,14 @@ HEARING_KIND_LABEL: dict[int, str] = {
 # etapa, o que reduz o risco de avisar algo que o escritório ainda vai cancelar.
 CATCH_UP_DAYS: int = 7
 
+# Modo de teste: TODOS os avisos vão para um único número (configurado em
+# HEARINGS_TEST_RECIPIENT) em vez do síndico. O destinatário real continua sendo
+# resolvido no EasyJur e fica anotado no aviso, para conferir antes de ligar
+# o envio de verdade. Avisos de teste e reais têm idempotência SEPARADA: o que
+# foi para o número de teste ainda será enviado ao síndico quando o modo real
+# for ligado (se a etapa ainda estiver dentro do CATCH_UP_DAYS).
+TEST_SOURCE: str = "teste"
+
 TEMPLATE_NAME: str = "aviso_audiencias_resumo_v1"
 TEMPLATE_LANGUAGE: str = "pt_BR"
 REF_TYPE: str = "hearing_summary"
@@ -105,7 +113,7 @@ class HearingDetail:
 class Recipient:
     phone: str
     name: str | None
-    source: str                       # "sindico" | "condominio"
+    source: str                       # "sindico" | "condominio" | "teste"
 
 
 @dataclass
@@ -299,6 +307,22 @@ class HearingNoticePlanner:
         return recipient
 
 
+def redirect_to_test_recipient(planned: list[PlannedNotice], phone: str) -> None:
+    """
+    Modo de teste: troca o destinatário de TODOS os avisos pelo número de
+    teste, inclusive os que seriam pulados por falta de contato. Quem receberia
+    de verdade vai no nome (sem o telefone, para não espalhar PII nos logs; o
+    --dry-run mostra o telefone).
+    """
+    for p in planned:
+        if p.recipient is not None:
+            intended = f"{p.recipient.name or '?'} ({p.recipient.source})"
+        else:
+            intended = f"ninguém: {p.skip_reason}"
+        p.recipient = Recipient(phone=phone, name=f"[teste] seria: {intended}", source=TEST_SOURCE)
+        p.skip_reason = None
+
+
 # ── Gravação (PlannedNotice → hearing_notices + outbox) ───────────────────────
 
 def enqueue_notices(
@@ -308,7 +332,7 @@ def enqueue_notices(
     Grava cada aviso e enfileira o template no outbox, numa transação (commit no fim).
 
     Idempotente por audiência: o que já saiu num aviso enfileirado para o mesmo
-    condomínio e data não entra de novo. Um aviso `skipped` é reaproveitado e
+    condomínio e data não entra de novo (contando separadamente teste e real). Um aviso `skipped` é reaproveitado e
     enfileirado se agora houver contato.
     """
     now = now or datetime.datetime.now()
@@ -316,9 +340,13 @@ def enqueue_notices(
 
     for p in planned:
         existing = notices_repo.list_by_condo_and_date(db, p.condo_id, p.hearing_date)
+        # Teste e real não se enxergam: o que foi só para o número de teste
+        # continua pendente para o síndico (ver TEST_SOURCE).
+        test_mode = p.recipient is not None and p.recipient.source == TEST_SOURCE
         already = {
             h["agenda_id"]
-            for n in existing if n.status == HearingNoticeStatus.QUEUED
+            for n in existing
+            if n.status == HearingNoticeStatus.QUEUED and (n.recipient_source == TEST_SOURCE) == test_mode
             for h in (n.hearings or [])
         }
         pending = [h for h in p.hearings if h.agenda_id not in already]
