@@ -6,8 +6,8 @@
 #   sudo /usr/local/sbin/cobrax-deploy <sha>      # publica um commit específico (rollback)
 #
 # O deploy contínuo (GitHub Actions) chama esta mesma rotina com o SHA que
-# passou nos testes, via deploy-gate.sh. Só commits que fazem parte da main
-# são aceitos.
+# passou nos testes, via deploy-gate.sh. Só commits da linha principal da
+# main (merges de PR, não commits intermediários de branch) são aceitos.
 #
 # ATENÇÃO: a saída deste script aparece no log público do GitHub Actions
 # (o repositório é público). Nunca imprima segredos nem o conteúdo do .env.
@@ -32,8 +32,11 @@ fi
 echo "==> Código"
 as_app "git fetch -q origin main"
 TARGET="${SHA:-origin/main}"
-if ! as_app "git merge-base --is-ancestor $TARGET origin/main" 2>/dev/null; then
-	echo "O commit $TARGET não faz parte da main — recusado." >&2
+# Só commits da "linha principal" da main (--first-parent): o commit de merge
+# de um PR entra, os commits intermediários do branch (nunca testados sozinhos)
+# não. O grep lê a lista inteira (sem -q) para não quebrar o pipe.
+if [[ -n $SHA ]] && ! as_app "git rev-list --first-parent origin/main | grep -x $SHA >/dev/null"; then
+	echo "O commit $SHA não está na linha principal da main — recusado." >&2
 	exit 2
 fi
 as_app "git reset -q --hard $TARGET && git log --oneline -1"
@@ -57,11 +60,16 @@ systemctl reload caddy
 # para /opt/cobrax (que pertence ao usuário cobrax). Valem a partir do
 # PRÓXIMO deploy. O mv troca o arquivo de forma atômica, sem afetar este
 # processo, que já está lendo a versão anterior.
-for pair in deploy.sh:cobrax-deploy deploy-gate.sh:cobrax-deploy-gate; do
-	src="$APP/deploy/${pair%%:*}" dst="/usr/local/sbin/${pair##*:}"
-	install -m 755 -o root -g root "$src" "$dst.new"
-	mv -f "$dst.new" "$dst"
-done
+# Rollback para um commit anterior ao deploy contínuo (sem deploy-gate.sh):
+# as cópias atuais são mantidas, senão o deploy automático quebraria.
+if [[ -f $APP/deploy/deploy-gate.sh ]]; then
+	install -m 755 -o root -g root "$APP/deploy/deploy.sh" /usr/local/sbin/cobrax-deploy.new
+	install -m 755 -o root -g root "$APP/deploy/deploy-gate.sh" /usr/local/sbin/cobrax-deploy-gate.new
+	mv -f /usr/local/sbin/cobrax-deploy.new /usr/local/sbin/cobrax-deploy
+	mv -f /usr/local/sbin/cobrax-deploy-gate.new /usr/local/sbin/cobrax-deploy-gate
+else
+	echo "Commit sem deploy-gate.sh: scripts de deploy em /usr/local/sbin mantidos."
+fi
 
 echo "==> Saúde"
 for _ in $(seq 1 20); do

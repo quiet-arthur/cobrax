@@ -50,5 +50,9 @@ if [[ -n $allow ]] && ! grep -qw deployer <<<"$allow"; then
 	exit 1
 fi
 
-echo "Pronto. Host key deste servidor (para a variável DEPLOY_KNOWN_HOSTS):"
+# Linha pronta para a variável DEPLOY_KNOWN_HOSTS, lida direto do servidor
+# (não use ssh-keyscan de fora: ele confia em quem responder primeiro).
+echo "Pronto. Valor de DEPLOY_KNOWN_HOSTS (troque <IP> pelo IP público do VPS):"
+echo "<IP> $(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)"
+echo "Fingerprint, para conferir com o seu known_hosts:"
 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
