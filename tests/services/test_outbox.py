@@ -7,6 +7,7 @@ então não é preciso simular HTTP aqui — isso já é coberto em
 tests/adapters/test_cloud_api_client.py.
 """
 import datetime
+import logging
 
 import pytest
 from sqlalchemy import create_engine
@@ -294,3 +295,27 @@ class TestApplyStatusUpdate:
 
     def test_unknown_wamid_returns_false(self, db):
         assert apply_status_update(db, wamid="wamid.NOPE", status="delivered", timestamp=T1) is False
+
+
+# ── Logs de execuções ociosas (timer a cada 30 s) ─────────────────────────────
+
+class TestIdleLogging:
+    def test_fila_vazia_nao_gera_log(self, db, caplog):
+        with caplog.at_level(logging.INFO):
+            summary = OutboxSender(FakeClient()).process_due(db, now=NOW)
+        assert summary.idle
+        assert "[Outbox]" not in caplog.text
+
+    def test_envio_continua_sendo_logado(self, db, caplog):
+        enqueue(db)
+        with caplog.at_level(logging.INFO):
+            summary = OutboxSender(FakeClient(ok())).process_due(db, now=NOW)
+        assert not summary.idle
+        assert "1 enviadas" in caplog.text
+
+    def test_interrupcao_por_autenticacao_nunca_e_ociosa(self, db, caplog):
+        enqueue(db)
+        with caplog.at_level(logging.INFO):
+            summary = OutboxSender(FakeClient(err(401, 190))).process_due(db, now=NOW)
+        assert summary.halted and not summary.idle
+        assert "INTERROMPIDO" in caplog.text

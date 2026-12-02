@@ -190,7 +190,8 @@ def send_outbox(db: Session) -> bool:
         api_version=CLOUD_API_CONFIG["api_version"],
     ) as client:
         summary = run_outbox(db, OutboxSender(client))
-    logging.info(f"=== Outbox encerrado | {summary} ===")
+    if not summary.idle:
+        logging.info(f"=== Outbox encerrado | {summary} ===")
     return not summary.halted
 
 
