@@ -69,6 +69,12 @@ class SendSummary:
     halted: bool = False
     halt_reason: str | None = field(default=None)
 
+    @property
+    def idle(self) -> bool:
+        """Nada aconteceu: fila vazia. O timer roda a cada 30 s, então execuções
+        ociosas não devem gerar log (o journal ficaria só com "0 enviadas")."""
+        return not (self.sent or self.retried or self.failed or self.recovered or self.halted)
+
 
 class OutboxSender:
     def __init__(self, client: CloudAPIClient):
@@ -142,11 +148,12 @@ class OutboxSender:
                 logger.error(f"[Outbox] Mensagem {msg.id} falhou: {result.error}")
             db.commit()
 
-        logger.info(
-            f"[Outbox] Lote: {summary.sent} enviadas, {summary.retried} reagendadas, "
-            f"{summary.failed} falharam, {summary.recovered} recuperadas"
-            + (" — INTERROMPIDO" if summary.halted else "")
-        )
+        if not summary.idle:
+            logger.info(
+                f"[Outbox] Lote: {summary.sent} enviadas, {summary.retried} reagendadas, "
+                f"{summary.failed} falharam, {summary.recovered} recuperadas"
+                + (" — INTERROMPIDO" if summary.halted else "")
+            )
         return summary
 
     def _dispatch(self, msg: OutboxMessage) -> CloudSendResult:

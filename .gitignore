@@ -24,3 +24,6 @@ CLAUDE.md
 
 # Relatórios exportados da Almah (dados pessoais)
 *.pdf
+
+# Notas de trabalho locais (decisões em aberto, não vão para o repositório público)
+TASKS.md
