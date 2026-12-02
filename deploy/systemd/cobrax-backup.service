@@ -1,0 +1,25 @@
+# Backup consistente do SQLite (src/backup_db.py). Disparado pelo
+# cobrax-backup.timer e pelo deploy.sh antes de cada atualização.
+# Sai com código 1 se o backup falhar → aparece em `systemctl --failed`.
+[Unit]
+Description=Cobrax - backup do banco SQLite
+
+[Service]
+Type=oneshot
+User=cobrax
+Group=cobrax
+WorkingDirectory=/opt/cobrax
+ExecStart=/opt/cobrax/.venv/bin/python -m src.backup_db
+Environment=COBRAX_BACKUP_DIR=/var/backups/cobrax
+
+NoNewPrivileges=true
+ProtectSystem=strict
+# data/ precisa de escrita só por causa do -shm do WAL (leitura do banco).
+# /var/backups/cobrax é gravável SÓ por este serviço: o webhook (exposto à
+# internet) roda com ReadWritePaths=/opt/cobrax/data e não consegue apagar
+# ou alterar os backups, mesmo sendo o mesmo usuário.
+ReadWritePaths=/opt/cobrax/data /var/backups/cobrax
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true

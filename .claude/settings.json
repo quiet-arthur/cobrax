@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "deny": [
+      "mcp__claude_ai_WhatsApp_Business_Tools__whatsapp_biz_send_message"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/block-real-sends.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
