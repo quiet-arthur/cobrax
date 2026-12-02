@@ -1,0 +1,11 @@
+[Unit]
+Description=Cobrax - backup do banco, todo dia às 02:30
+
+[Timer]
+# Horário de Campo Grande (timezone do servidor), fora do horário de uso.
+# Persistent: se o servidor estava desligado às 02:30, roda assim que voltar.
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

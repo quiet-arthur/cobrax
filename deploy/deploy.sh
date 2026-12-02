@@ -29,6 +29,19 @@ if ! flock -w 300 9; then
 	exit 1
 fi
 
+echo "==> Backup do banco"
+# Antes de mexer em código ou schema: se o deploy estragar o banco, há um
+# ponto de restauração de minutos antes. Falha no backup interrompe o deploy.
+# Pulado quando a unidade ainda não foi instalada (primeiro deploy com backup)
+# ou quando o código atual é de antes do backup existir (após um rollback):
+# sem isso, o deploy de volta para frente falharia aqui e ficaria travado.
+install -d -m 700 -o cobrax -g cobrax /var/backups/cobrax
+if systemctl cat cobrax-backup.service >/dev/null 2>&1 && [[ -f $APP/src/backup_db.py ]]; then
+	systemctl start cobrax-backup.service
+else
+	echo "Backup indisponível nesta versão do código — pulando."
+fi
+
 echo "==> Código"
 as_app "git fetch -q origin main"
 TARGET="${SHA:-origin/main}"
@@ -49,6 +62,7 @@ install -m 644 "$APP"/deploy/systemd/cobrax-*.service "$APP"/deploy/systemd/cobr
 install -m 644 "$APP"/deploy/Caddyfile /etc/caddy/Caddyfile
 systemctl daemon-reload
 systemctl enable --now cobrax-outbox.timer >/dev/null
+systemctl enable --now cobrax-backup.timer >/dev/null
 # cobrax-hearings.timer é instalado mas NÃO ligado aqui: os avisos reais só
 # começam quando alguém liga de propósito (systemctl enable --now cobrax-hearings.timer).
 systemctl enable cobrax-webhook.service >/dev/null
