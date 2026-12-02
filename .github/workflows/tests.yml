@@ -1,4 +1,4 @@
-# Roda a suíte de testes a cada push e pull request.
+# Roda a suíte de testes a cada push e pull request; na main, dispara o deploy.
 # Nenhum segredo é necessário: os testes usam SQLite em memória e mocks de HTTP.
 name: Testes
 
@@ -27,3 +27,11 @@ jobs:
 
       - name: Roda os testes com cobertura
         run: uv run pytest tests/ --cov=src --cov-report=term-missing
+
+  # Deploy contínuo: só em push na main, só se os testes passaram, e só depois
+  # que o servidor foi preparado (variável DEPLOY_HOST definida no GitHub).
+  deploy:
+    needs: pytest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_HOST != ''
+    uses: ./.github/workflows/deploy.yml
+    secrets: inherit

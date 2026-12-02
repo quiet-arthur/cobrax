@@ -1,0 +1,69 @@
+# Publica um commit da main no VPS (cobrax-prod).
+#
+# - Automático: chamado pelo workflow "Testes" depois que o pytest passa num
+#   push para a main (publica exatamente o commit testado).
+# - Manual / rollback: Actions → Deploy → Run workflow, informando o SHA de um
+#   commit antigo da main (vazio = commit atual da main).
+#
+# Segredos ficam no environment "production", que só libera para a main.
+# O servidor só aceita "deploy <sha>" desta chave (deploy/deploy-gate.sh).
+name: Deploy
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "SHA completo (40 caracteres) de um commit da main. Vazio = commit atual."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: https://api.laeltonrenato.com.br/health
+    # Nunca dois deploys ao mesmo tempo; o segundo espera (não cancela) o primeiro.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - name: Define o commit a publicar
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          sha="${INPUT_SHA:-$GITHUB_SHA}"
+          if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::SHA inválido ('$sha'): use o hash completo de 40 caracteres."
+            exit 1
+          fi
+          echo "DEPLOY_SHA=$sha" >> "$GITHUB_ENV"
+          echo "Publicando $sha"
+
+      - name: Publica no VPS
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          # Host key fixada: nada de StrictHostKeyChecking=no.
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+            "deployer@$DEPLOY_HOST" "deploy $DEPLOY_SHA"
+
+      - name: Confere pela internet (Caddy + HTTPS)
+        run: curl -fsS --retry 5 --retry-delay 3 --retry-all-errors https://api.laeltonrenato.com.br/health
+
+      - name: Remove a chave do runner
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
