@@ -100,10 +100,11 @@ def _print_detail_mode(units, detail, args) -> int:
 
     # Só agora toca no banco: data/ precisa existir antes de o SQLite abrir o arquivo.
     Path("data").mkdir(exist_ok=True)
-    from src.repositories.database import Base, SessionLocal, engine
+    from src.repositories.database import SessionLocal, engine
+    from src.repositories.migrations import upgrade_to_head
     from src.services.processor import sync_data
 
-    Base.metadata.create_all(bind=engine)
+    upgrade_to_head(engine)                     # ferramenta local: migra o banco local se preciso
     db = SessionLocal()
     try:
         unit_records, debt_records = result.sync_records()

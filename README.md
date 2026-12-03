@@ -16,7 +16,8 @@ O sistema opera segmentando domínios limpos sem atrito de infraestrutura (`src/
 - `src/services/`: Orquestradores das regras de negócio.
 - `src/repositories/`: Classes de banco de dados e consultas.
 - `tests/`: Suíte automatizada sob paradigma `pytest`.
-- `scripts/`: Utilitários isolados (ex: `migrate_db.py`).
+- `migrations/`: Migrações do banco (Alembic), aplicadas em ordem pelo deploy.
+- `scripts/`: Utilitários isolados (ex: `cloud_api_smoke.py`).
 - `data/`: Persistência local ignorada no repositório (`cobrax.db`).
 
 ## 🚀 Como Rodar e Testar
@@ -27,7 +28,12 @@ O sistema opera segmentando domínios limpos sem atrito de infraestrutura (`src/
    uv sync
    ```
 
-2. **Executar a Aplicação:**
+2. **Criar/atualizar o banco local** (uma vez depois de clonar, e sempre que puxar código com migração nova; o app recusa rodar com o banco desatualizado):
+   ```bash
+   uv run python -m src.migrate
+   ```
+
+3. **Executar a Aplicação:**
    Para simular o disparo de notificações de dívidas (sem enviar nada para os números reais), use:
    ```bash
    uv run python -m src.main --dry-run
@@ -41,10 +47,22 @@ O sistema opera segmentando domínios limpos sem atrito de infraestrutura (`src/
    uv run python -m src.main --interactive --notify
    ```
 
-3. **Executar Testes de Regressão e Cobertura:**
+4. **Executar Testes de Regressão e Cobertura:**
    ```bash
    uv run pytest tests/ --cov=src --cov-report=term-missing
    ```
+
+## 🗄 Mudanças no banco (migrações)
+
+O schema do banco evolui por migrações do Alembic em `migrations/versions/`. O deploy (`deploy/deploy.sh`) faz o backup, troca o código e roda `python -m src.migrate` antes de religar os serviços. O app só **confere** a versão do banco: nunca cria nem altera tabelas.
+
+Para mudar o schema:
+1. Altere o model em `src/domain/models.py`.
+2. Gere a migração: `uv run alembic revision --autogenerate -m "descricao_curta"`.
+3. **Revise** o arquivo gerado (o autogenerate não percebe tudo, por exemplo renomeações).
+4. `uv run pytest tests/repositories/test_migrations.py`: falha se model e migrações divergirem.
+
+Regra: migrações só **acrescentam** (tabela nova, coluna anulável ou com default). O rollback do deploy volta o código, não o banco, e o código antigo precisa funcionar com colunas a mais. Para desfazer dados, restaure um backup (`src/backup_db.py`).
 
 ## 📅 Avisos de audiência: modo teste → envio real
 

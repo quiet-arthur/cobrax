@@ -33,7 +33,8 @@ from src.adapters.cloud_api_client import CloudAPIClient
 from src.adapters.easyjur_client import EasyJurClient, EasyJurError
 from src.adapters.evolution_client import EvolutionAPIClient
 from src.config.settings import CLOUD_API_CONFIG, EASYJUR_CONFIG, EVOLUTION_CONFIG, HEARINGS_CONFIG
-from src.repositories.database import Base, SessionLocal, engine
+from src.repositories.database import SessionLocal, engine
+from src.repositories.migrations import SchemaOutdatedError, ensure_schema_current
 from src.services.hearings import (
     HearingNoticePlanner,
     enqueue_notices,
@@ -262,10 +263,15 @@ def run_hearings(
 
 def main() -> None:
     """Ponto de entrada principal do Cobrax."""
-    # Init DB
-    Base.metadata.create_all(bind=engine)
-    db = SessionLocal()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    # O schema é responsabilidade das migrações (deploy.sh → src.migrate). Aqui só
+    # se confere: código novo com banco velho para na hora, com a instrução.
+    try:
+        ensure_schema_current(engine)
+    except SchemaOutdatedError as e:
+        logging.error(f"[Banco] {e}")
+        sys.exit(1)
+    db = SessionLocal()
 
     if "--send-outbox" in sys.argv:
         ok = send_outbox(db)

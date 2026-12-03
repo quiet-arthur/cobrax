@@ -30,9 +30,8 @@ from fastapi.responses import PlainTextResponse
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-import src.domain.models  # noqa: F401 — registra as tabelas no metadata antes do create_all
 from src.adapters.whatsapp_webhook import parse_webhook, verify_signature
-from src.repositories.database import Base
+from src.repositories.migrations import ensure_schema_current
 from src.services.webhook_handler import ButtonHandler, WebhookHandler
 
 
@@ -81,8 +80,15 @@ def create_app(
     config: WebhookConfig,
     engine: Engine,
     button_handlers: dict[str, ButtonHandler] | None = None,
+    check_schema: bool = False,
 ) -> FastAPI:
-    """Monta a aplicação. Recebe config e engine por parâmetro para os testes."""
+    """
+    Monta a aplicação. Recebe config e engine por parâmetro para os testes.
+
+    O schema é criado pelas migrações (deploy.sh → src.migrate), nunca aqui.
+    Com check_schema=True (produção), a subida falha se o banco não estiver na
+    última migração: o health check do deploy acusa na hora.
+    """
     if not config.app_secret:
         logger.error("[Webhook] WHATSAPP_APP_SECRET vazio: todo POST será rejeitado (403).")
     if not config.verify_token:
@@ -94,7 +100,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        Base.metadata.create_all(bind=engine)
+        if check_schema:
+            ensure_schema_current(engine)
         yield
 
     app = FastAPI(title="Cobrax — webhook WhatsApp", lifespan=lifespan, docs_url=None, redoc_url=None)
@@ -176,6 +183,7 @@ def _build_default_app() -> FastAPI:
         ),
         engine,
         button_handlers={HEARING_SUMMARY: handle_hearing_button},
+        check_schema=True,
     )
 
 

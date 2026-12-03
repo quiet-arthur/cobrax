@@ -5,6 +5,7 @@ description = "Sistema para controle, acompanhamento e automação de cobranças
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "alembic>=1.20.1",
     "beautifulsoup4>=4.14.3",
     "fastapi>=0.165.0",
     "httpx>=0.28.1",
