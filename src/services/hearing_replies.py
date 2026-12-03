@@ -14,6 +14,7 @@ texto livre — ela é enfileirada no outbox (nada é enviado direto daqui).
                               escritório ainda não existe.)
 """
 import logging
+import re
 
 from sqlalchemy.orm import Session
 
@@ -32,6 +33,12 @@ TALK_REPLY: str = (
     "Recebemos sua mensagem!\n\n"
     "Um membro do escritório L.R Advocacia vai retornar o contato em breve. Obrigado!"
 )
+
+# Nome próprio (parte contrária): o EasyJur grava em CAIXA ALTA. Partículas
+# ficam minúsculas (exceto no começo) e siglas de empresa ficam como estão.
+_NAME_PARTICLES: frozenset[str] = frozenset({"de", "da", "do", "das", "dos", "e"})
+_NAME_ACRONYMS: frozenset[str] = frozenset({"ME", "EPP", "EIRELI", "S/A", "S.A.", "S.A"})
+_NAME_SEGMENT_START = re.compile(r"(^|[-'])(\w)")
 
 # Limite da Cloud API para texto é 4096 caracteres; deixa folga
 MAX_TEXT_CHARS: int = 3900
@@ -65,7 +72,7 @@ def format_details(hearing_date, hearings: list[dict]) -> list[str]:
         if h.get("unidade"):
             lines.append(f"Unidade: {h['unidade']}")
         if h.get("parte_contraria"):
-            lines.append(f"Parte contrária: {h['parte_contraria']}")
+            lines.append(f"Parte contrária: {format_person_name(h['parte_contraria'])}")
         if h.get("vara"):
             lines.append(f"Vara: {h['vara']}")
         if h.get("local"):
@@ -83,6 +90,20 @@ def format_details(hearing_date, hearings: list[dict]) -> list[str]:
             current = f"{current}\n\n{block}"
     parts.append(current)
     return parts
+
+
+def format_person_name(name: str) -> str:
+    """"BELTRANO DA SILVA" → "Beltrano da Silva" (só as iniciais maiúsculas)."""
+    words: list[str] = []
+    for i, word in enumerate(name.split()):
+        if word.upper() in _NAME_ACRONYMS:
+            words.append(word.upper())
+        elif i > 0 and word.lower() in _NAME_PARTICLES:
+            words.append(word.lower())
+        else:
+            # Inicial maiúscula também depois de hífen/apóstrofo: Ana-Maria, D'Avila
+            words.append(_NAME_SEGMENT_START.sub(lambda m: m.group(1) + m.group(2).upper(), word.lower()))
+    return " ".join(words)
 
 
 def _reply(db: Session, inbound: InboundMessage, texts: list[str], *, kind: str) -> None:
