@@ -76,6 +76,28 @@ O destino dos avisos é definido **só no `.env` do servidor** (nunca no reposit
 
 Conferir antes de qualquer envio: `.venv/bin/python -m src.main --hearings --dry-run` (mostra o modo e quem receberia).
 
+### Os dois avisos
+
+| Aviso | Gatilho no EasyJur | Template | Timer |
+|---|---|---|---|
+| **Resumo** ("anote na agenda") | etapa "Comunicar cliente 1)" aberta, vencida até hoje (recupera até 7 dias) | `aviso_audiencias_resumo_v1` | `cobrax-hearings.timer`, dias úteis 08:00 (`--hearings`) |
+| **Do dia** (lembrete) | etapa "Comunicar cliente 2)" aberta com data de hoje; independe da etapa (1) | `aviso_audiencias_dia_v1` | `cobrax-hearings-day.timer`, dias úteis 07:00 (`--hearings-day`) |
+
+O deploy instala os dois timers, mas **não os liga**. O timer do dia só deve ser ligado depois que o template do dia estiver **aprovado como UTILITY** na Meta: `sudo systemctl enable --now cobrax-hearings-day.timer`. Conferir antes com `.venv/bin/python -m src.main --hearings-day --dry-run`.
+
+### Write-back no EasyJur
+
+No fim de cada execução (07:00 e 08:00), o Cobrax anota na etapa que disparou cada aviso:
+
+| Situação | No EasyJur |
+|---|---|
+| Lido | etapa **concluída**, e a resolução recebe envio + leitura |
+| Entregue, sem leitura até o horário da audiência | anotação "leitura não confirmada", etapa **aberta** |
+| Falha no envio | anotação, etapa aberta |
+| Pulado (sem contato) | anotação com o motivo, etapa aberta |
+
+A resolução é sempre **acrescentada** (notas manuais ficam). Uma etapa concluída ou cancelada à mão não é tocada. Avisos do modo teste nunca são escritos. O write-back fica desligado até `EASYJUR_WRITEBACK=sim` no `.env`.
+
 ### Ligar o envio real (e deixar rastro)
 
 1. No servidor: em `/opt/cobrax/.env`, remover `HEARINGS_TEST_RECIPIENT` e adicionar `HEARINGS_SEND_TO_SINDICOS=sim`.

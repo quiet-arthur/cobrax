@@ -31,11 +31,12 @@ import logging
 import re
 import unicodedata
 from dataclasses import asdict, dataclass, field
+from collections.abc import Callable
 from typing import Protocol
 
 from sqlalchemy.orm import Session
 
-from src.domain.models import HearingNotice, HearingNoticeStatus
+from src.domain.models import HearingNotice, HearingNoticeKind, HearingNoticeStatus
 from src.repositories import hearing_notices as notices_repo
 from src.repositories import outbox as outbox_repo
 from src.services.notifier import _normalize_phone
@@ -54,6 +55,12 @@ WORKFLOW_INSTRUCAO: int = 152187         # "AUDIÊNCIA DE INSTRUÇÃO E JULGAMEN
 STEP_COMUNICAR_CONCILIACAO: int = 247301
 STEP_COMUNICAR_INSTRUCAO: int = 229760
 COMMUNICATE_STEPS: tuple[int, ...] = (STEP_COMUNICAR_CONCILIACAO, STEP_COMUNICAR_INSTRUCAO)
+
+# Etapa "Comunicar cliente 2)" (prazo 0 = dia da audiência) de cada workflow:
+# dispara o aviso do DIA. Independe da etapa (1) — as duas nascem juntas.
+STEP_DIA_CONCILIACAO: int = 256463
+STEP_DIA_INSTRUCAO: int = 256464
+DAY_STEPS: tuple[int, ...] = (STEP_DIA_CONCILIACAO, STEP_DIA_INSTRUCAO)
 
 HEARING_KIND_LABEL: dict[int, str] = {
     WORKFLOW_CONCILIACAO: "Conciliação",
@@ -77,6 +84,16 @@ TEST_SOURCE: str = "teste"
 TEMPLATE_NAME: str = "aviso_audiencias_resumo_v1"
 TEMPLATE_LANGUAGE: str = "pt_BR"
 REF_TYPE: str = "hearing_summary"
+
+# Aviso do dia: mesmos parâmetros e botões do resumo ({{1}} condomínio,
+# {{2}} data, {{3}} quantidade). Template precisa estar aprovado como UTILITY.
+DAY_TEMPLATE_NAME: str = "aviso_audiencias_dia_v1"
+DAY_REF_TYPE: str = "hearing_day"
+
+_TEMPLATE_BY_KIND: dict[str, tuple[str, str]] = {
+    HearingNoticeKind.SUMMARY: (TEMPLATE_NAME, REF_TYPE),
+    HearingNoticeKind.DAY: (DAY_TEMPLATE_NAME, DAY_REF_TYPE),
+}
 
 # Papéis em "pessoas vinculadas" que contam como responsável pelo condomínio
 _RESPONSIBLE_ROLES: tuple[str, ...] = ("SINDIC", "REPRESENTANTE")
@@ -125,6 +142,7 @@ class PlannedNotice:
     hearings: list[HearingDetail] = field(default_factory=list)
     recipient: Recipient | None = None
     skip_reason: str | None = None
+    kind: str = HearingNoticeKind.SUMMARY
 
     @property
     def template_params(self) -> list[str]:
@@ -194,13 +212,46 @@ class HearingNoticePlanner:
         self._recipients: dict[int, Recipient | None] = {}
 
     def plan(self, today: datetime.date) -> list[PlannedNotice]:
+        """Resumos (aviso 1): etapas "Comunicar cliente" vencidas até hoje, audiência no futuro."""
+        return self._plan(
+            COMMUNICATE_STEPS,
+            first_day=today - datetime.timedelta(days=CATCH_UP_DAYS),
+            last_day=today,
+            kind=HearingNoticeKind.SUMMARY,
+            keep=lambda hearing_date, hora: hearing_date > today,     # já aconteceu (ou é hoje): não
+        )
+
+    def plan_day(self, now: datetime.datetime) -> list[PlannedNotice]:
+        """
+        Avisos do dia (aviso 2): etapas "Comunicar cliente 2)" com data de HOJE
+        (sem recuperação de dias anteriores: "hoje" não serve em outro dia) e
+        audiência hoje, ainda por acontecer. Sem horário (00:00) entra.
+        """
+        today, clock = now.date(), now.strftime("%H:%M")
+        return self._plan(
+            DAY_STEPS,
+            first_day=today,
+            last_day=today,
+            kind=HearingNoticeKind.DAY,
+            keep=lambda hearing_date, hora: hearing_date == today and (hora is None or hora > clock),
+        )
+
+    def _plan(
+        self,
+        step_ids: tuple[int, ...],
+        *,
+        first_day: datetime.date,
+        last_day: datetime.date,
+        kind: str,
+        keep: Callable[[datetime.date, str | None], bool],
+    ) -> list[PlannedNotice]:
         steps: list[dict] = []
-        for step_id in COMMUNICATE_STEPS:
+        for step_id in step_ids:
             steps += self.ej.list_agenda(
                 subprazo=step_id,
                 status="A",                           # concluída/cancelada: não avisa
-                data_interna_inicio=(today - datetime.timedelta(days=CATCH_UP_DAYS)).isoformat(),
-                data_interna_fim=today.isoformat(),
+                data_interna_inicio=first_day.isoformat(),
+                data_interna_fim=last_day.isoformat(),
             )
 
         groups: dict[tuple[int, datetime.date], PlannedNotice] = {}
@@ -222,8 +273,8 @@ class HearingNoticePlanner:
             except (KeyError, TypeError, ValueError):
                 logger.warning(f"[Audiências] Agenda {hearing.get('id')} sem data válida; ignorada.")
                 continue
-            if hearing_date <= today:
-                continue                              # audiência já aconteceu (ou é hoje)
+            if not keep(hearing_date, format_hour(hearing.get("hora_inicio"))):
+                continue
 
             condo = self._pessoa(hearing["cliente"])
             if condo is None or not is_condominium(condo):
@@ -238,6 +289,7 @@ class HearingNoticePlanner:
                     condo_name=condo.get("nome") or hearing.get("nome_cliente") or "",
                     hearing_date=hearing_date,
                     send_on=step_date,
+                    kind=kind,
                 )
             notice.send_on = min(notice.send_on, step_date)
             items_by_group.setdefault(key, []).append((hearing, step))
@@ -339,7 +391,8 @@ def enqueue_notices(
     summary = EnqueueSummary()
 
     for p in planned:
-        existing = notices_repo.list_by_condo_and_date(db, p.condo_id, p.hearing_date)
+        # Resumo e aviso do dia têm idempotência separada: um não bloqueia o outro
+        existing = notices_repo.list_by_condo_and_date(db, p.condo_id, p.hearing_date, kind=p.kind)
         # Teste e real não se enxergam: o que foi só para o número de teste
         # continua pendente para o síndico (ver TEST_SOURCE).
         test_mode = p.recipient is not None and p.recipient.source == TEST_SOURCE
@@ -357,6 +410,7 @@ def enqueue_notices(
         notice = next((n for n in existing if n.status == HearingNoticeStatus.SKIPPED), None)
         if notice is None:
             notice = notices_repo.add(db, HearingNotice(
+                kind=p.kind,
                 condo_id=p.condo_id,
                 condo_name=p.condo_name,
                 hearing_date=p.hearing_date,
@@ -376,17 +430,18 @@ def enqueue_notices(
             notice.status = HearingNoticeStatus.SKIPPED
             notice.skip_reason = p.skip_reason
             summary.skipped += 1
-            logger.warning(f"[Audiências] {p.condo_name} {p.hearing_date:%d/%m}: NÃO avisado — {p.skip_reason}.")
+            logger.warning(f"[Audiências] {p.condo_name} {p.hearing_date:%d/%m} ({p.kind}): NÃO avisado — {p.skip_reason}.")
             continue
 
+        template_name, ref_type = _TEMPLATE_BY_KIND[p.kind]
         message = outbox_repo.enqueue_template(
             db,
             recipient=p.recipient.phone,
-            template_name=TEMPLATE_NAME,
+            template_name=template_name,
             language=TEMPLATE_LANGUAGE,
             params=template_params(p.condo_name, p.hearing_date, len(pending)),
-            dedupe_key=f"{REF_TYPE}:{notice.id}",
-            ref_type=REF_TYPE,
+            dedupe_key=f"{ref_type}:{notice.id}",
+            ref_type=ref_type,
             ref_id=str(notice.id),
             now=now,
         )
@@ -398,7 +453,7 @@ def enqueue_notices(
         notice.outbox_message_id = message.id if message else None
         summary.queued += 1
         logger.info(
-            f"[Audiências] {p.condo_name} {p.hearing_date:%d/%m}: {len(pending)} audiência(s) "
+            f"[Audiências] {p.condo_name} {p.hearing_date:%d/%m} ({p.kind}): {len(pending)} audiência(s) "
             f"→ {p.recipient.name or '?'} ({p.recipient.source})."
         )
 

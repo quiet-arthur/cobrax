@@ -38,6 +38,19 @@ def engine(tmp_path):
     eng.dispose()
 
 
+def legacy_db(engine) -> None:
+    """Banco como o de produção antes do Alembic: schema da baseline, sem alembic_version."""
+    from alembic import command
+
+    from src.repositories.migrations import _config
+
+    cfg = _config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.upgrade(cfg, BASELINE_REVISION)
+        conn.execute(text("DROP TABLE alembic_version"))
+
+
 def schema_diff(engine) -> list:
     with engine.connect() as conn:
         return compare_metadata(MigrationContext.configure(conn), Base.metadata)
@@ -58,7 +71,7 @@ def test_migracoes_e_models_estao_em_sincronia(engine):
 
 
 def test_banco_antigo_e_carimbado_sem_perder_dados(engine):
-    Base.metadata.create_all(engine)                                   # como produção hoje
+    legacy_db(engine)                                                  # como produção até 02/12/2026
     with engine.begin() as conn:
         conn.execute(text(
             "INSERT INTO outbox_messages (channel, recipient, kind, status, attempts, created_at) "
@@ -84,7 +97,7 @@ def test_baseline_e_a_primeira_revisao():
 
 
 def test_banco_sem_versao_nao_passa_na_conferencia(engine):
-    Base.metadata.create_all(engine)
+    legacy_db(engine)
     with pytest.raises(SchemaOutdatedError, match="python -m src.migrate"):
         ensure_schema_current(engine)
 
@@ -112,3 +125,18 @@ def test_main_recusa_rodar_com_banco_desatualizado(engine, monkeypatch):
     with pytest.raises(SystemExit) as exit_info:
         cobrax_main.main()
     assert exit_info.value.code == 1
+
+
+def test_0002_avisos_existentes_viram_resumo(engine):
+    legacy_db(engine)
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO hearing_notices (condo_id, condo_name, hearing_date, send_on, status, hearings, "
+            "created_at, updated_at) VALUES (1, 'CONDOMINIO TESTE', '2026-12-09', '2026-12-02', 'queued', "
+            "'[]', '2026-12-02 08:00:00', '2026-12-02 08:00:00')"
+        ))
+
+    upgrade_to_head(engine)
+
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT kind, writeback FROM hearing_notices")).one() == ("resumo", None)

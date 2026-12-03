@@ -176,6 +176,16 @@ class HearingNoticeStatus:
     SKIPPED = "skipped"
 
 
+class HearingNoticeKind:
+    """
+    - resumo: 7 dias antes ("anote na agenda"), etapa "Comunicar cliente 1)".
+    - dia:    no dia da audiência (lembrete), etapa "Comunicar cliente 2)".
+    Cada tipo tem idempotência própria: um não bloqueia o outro.
+    """
+    SUMMARY = "resumo"
+    DAY = "dia"
+
+
 class HearingNotice(Base):
     """
     Resumo de audiências de UM condomínio em UMA data, avisado ao síndico.
@@ -190,6 +200,8 @@ class HearingNotice(Base):
     __tablename__ = "hearing_notices"
 
     id = Column(Integer, primary_key=True, index=True)
+    kind = Column(String, nullable=False, default=HearingNoticeKind.SUMMARY,
+                  server_default=HearingNoticeKind.SUMMARY)  # HearingNoticeKind
     condo_id = Column(Integer, nullable=False, index=True)    # id da pessoa (cliente) no EasyJur
     condo_name = Column(String, nullable=False)
     hearing_date = Column(Date, nullable=False)
@@ -203,6 +215,11 @@ class HearingNotice(Base):
 
     hearings = Column(JSON, nullable=False)                   # lista de HearingDetail (dicts)
     outbox_message_id = Column(Integer, ForeignKey("outbox_messages.id"), nullable=True)
+
+    # Write-back no EasyJur: o que já foi escrito em cada etapa, {etapa_id: estado}
+    # (ver src/services/easyjur_writeback.py). Reatribuir o dict ao alterar: o
+    # SQLAlchemy não detecta mudança dentro de um JSON.
+    writeback = Column(JSON, nullable=True)
 
     created_at = Column(DateTime, nullable=False)
     updated_at = Column(DateTime, nullable=False)

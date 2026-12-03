@@ -1,0 +1,23 @@
+# Enfileira os avisos do DIA da audiência (EasyJur → outbox) e roda o
+# write-back no EasyJur. Disparado pelo cobrax-hearings-day.timer; o envio em
+# si fica com o cobrax-outbox.timer.
+# Sai com código 1 se o EasyJur falhar → aparece em `systemctl --failed`.
+[Unit]
+Description=Cobrax - aviso do dia da audiência ao síndico (EasyJur)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=cobrax
+Group=cobrax
+WorkingDirectory=/opt/cobrax
+ExecStart=/opt/cobrax/.venv/bin/python -m src.main --hearings-day
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/cobrax/data
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true

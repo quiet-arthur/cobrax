@@ -111,6 +111,9 @@ EASYJUR_CONFIG = {
 HEARINGS_CONFIG = {
     "test_recipient":   os.getenv("HEARINGS_TEST_RECIPIENT", "").strip(),
     "send_to_sindicos": os.getenv("HEARINGS_SEND_TO_SINDICOS", "").strip().lower() == "sim",
+    # Write-back no EasyJur (concluir/anotar as etapas "Comunicar cliente").
+    # Desligado por padrão; avisos do modo teste nunca são escritos.
+    "easyjur_writeback": os.getenv("EASYJUR_WRITEBACK", "").strip().lower() == "sim",
 }
 
 # ===========================

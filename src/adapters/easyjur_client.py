@@ -1,7 +1,8 @@
 """
 EasyJurClient
 -------------
-Wrapper HTTP (somente leitura) da API REST do EasyJur OS.
+Wrapper HTTP da API REST do EasyJur OS. Lê agenda/processos/pessoas e, para
+o write-back, ESCREVE apenas em itens de agenda (status e resolução das etapas).
 
 Documentação: https://api.easyjur.com (OpenAPI em /openapi.json)
   Base URL:     https://api.easyjur.com/api/v1
@@ -15,6 +16,8 @@ Endpoints utilizados:
   GET /processos/{id}       → capa do processo (número CNJ, vara, detalhes da pasta)
   GET /pessoas/{id}         → cadastro completo de uma pessoa (condomínio, síndico)
   GET /pessoas?nome=...     → busca parcial por nome (localizar o síndico)
+  PUT /agenda/{id}          → edição PARCIAL de um item (só os campos enviados);
+                              usado para concluir/anotar etapas "Comunicar cliente"
 
 Limites: cota mensal de requisições + 500 req/min (acima disso → 429).
 Respostas: {"data": ..., "meta": {"page", "page_size", "total", "total_pages"}}.
@@ -96,6 +99,15 @@ class EasyJurClient:
         """Busca parcial (LIKE) por nome. Quem chama decide o que é um match exato."""
         return self._get_all_pages("/pessoas", {"nome": nome})
 
+    def update_agenda(self, agenda_id: int, **fields: str | int | None) -> dict:
+        """
+        Edição parcial de um item de agenda (principal ou etapa): só os campos
+        não-None são enviados. Atenção: `resolucao` é SOBRESCRITA — quem chama
+        precisa concatenar ao texto atual se quiser preservá-lo.
+        """
+        body = {k: v for k, v in fields.items() if v is not None}
+        return self._request(f"/agenda/{agenda_id}", method="PUT", json_body=body).get("data") or {}
+
     # ── Internals ─────────────────────────────────────────────────────────────
 
     def _get_one(self, path: str) -> dict | None:
@@ -120,28 +132,30 @@ class EasyJurClient:
         logger.warning(f"[EasyJur] {path}: limite de {MAX_PAGES} páginas atingido; resultado truncado.")
         return items
 
-    def _request(self, path: str, params: dict | None = None) -> dict:
+    def _request(
+        self, path: str, params: dict | None = None, *, method: str = "GET", json_body: dict | None = None
+    ) -> dict:
         url = f"{self.base_url}{path}"
         for attempt in (1, 2):
             try:
-                resp = self._client.get(url, params=params)
+                resp = self._client.request(method, url, params=params, json=json_body)
             except httpx.HTTPError as e:
-                raise EasyJurError(f"Falha de rede em GET {path}: {e}") from e
+                raise EasyJurError(f"Falha de rede em {method} {path}: {e}") from e
 
             if resp.status_code == 429 and attempt == 1:
-                logger.warning(f"[EasyJur] 429 em GET {path}; aguardando {self.retry_wait}s.")
+                logger.warning(f"[EasyJur] 429 em {method} {path}; aguardando {self.retry_wait}s.")
                 time.sleep(self.retry_wait)
                 continue
             if resp.status_code >= 400:
                 raise EasyJurError(
-                    f"GET {path} → HTTP {resp.status_code}: {_error_message(resp)}",
+                    f"{method} {path} → HTTP {resp.status_code}: {_error_message(resp)}",
                     status_code=resp.status_code,
                 )
             try:
                 return resp.json()
             except ValueError as e:
-                raise EasyJurError(f"GET {path}: resposta não é JSON") from e
-        raise EasyJurError(f"GET {path}: limite de requisições (429)", status_code=429)
+                raise EasyJurError(f"{method} {path}: resposta não é JSON") from e
+        raise EasyJurError(f"{method} {path}: limite de requisições (429)", status_code=429)
 
 
 def _error_message(resp: httpx.Response) -> str:

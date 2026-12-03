@@ -50,7 +50,7 @@ trap 'systemctl start cobrax-outbox.timer 2>/dev/null || true' EXIT
 systemctl stop cobrax-outbox.timer 2>/dev/null || true
 # Espera uma execução em andamento terminar (o envio não é interrompido).
 for _ in $(seq 1 60); do
-	systemctl is-active --quiet cobrax-outbox.service cobrax-hearings.service || break
+	systemctl is-active --quiet cobrax-outbox.service cobrax-hearings.service cobrax-hearings-day.service || break
 	sleep 1
 done
 
@@ -85,8 +85,9 @@ install -m 644 "$APP"/deploy/Caddyfile /etc/caddy/Caddyfile
 systemctl daemon-reload
 systemctl enable --now cobrax-outbox.timer >/dev/null
 systemctl enable --now cobrax-backup.timer >/dev/null
-# cobrax-hearings.timer é instalado mas NÃO ligado aqui: os avisos reais só
-# começam quando alguém liga de propósito (systemctl enable --now cobrax-hearings.timer).
+# cobrax-hearings.timer e cobrax-hearings-day.timer são instalados mas NÃO
+# ligados aqui: os avisos só começam quando alguém liga de propósito
+# (systemctl enable --now cobrax-hearings.timer / cobrax-hearings-day.timer).
 systemctl enable cobrax-webhook.service >/dev/null
 systemctl restart cobrax-webhook.service
 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
