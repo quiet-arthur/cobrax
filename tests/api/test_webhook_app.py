@@ -13,7 +13,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from src.api.app import WebhookConfig, create_app
-from src.domain.models import InboundMessage, OutboxStatus
+from src.domain.models import Base, InboundMessage, OutboxStatus
 from src.repositories import outbox as outbox_repo
 from tests.webhook_payloads import (
     PHONE_NUMBER_ID, button_message, contacts, dumps, envelope, sign, status, text_message,
@@ -25,7 +25,9 @@ VERIFY = "token-de-verificacao"
 
 @pytest.fixture()
 def engine():
-    return create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    eng = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(eng)               # em produção quem cria é a migração
+    return eng
 
 
 @pytest.fixture()
@@ -38,7 +40,7 @@ def db(engine):
 @pytest.fixture()
 def client(engine):
     app = create_app(WebhookConfig(SECRET, VERIFY, PHONE_NUMBER_ID), engine)
-    with TestClient(app) as c:  # o "with" roda o lifespan (create_all)
+    with TestClient(app) as c:  # o "with" roda o lifespan
         yield c
 
 
@@ -160,3 +162,13 @@ def test_instalar_redacao_duas_vezes_nao_duplica_filtro(engine):
     install_log_redaction()
     filtros = [f for f in logging.getLogger("uvicorn.access").filters if isinstance(f, RedactSecretsFilter)]
     assert len(filtros) == 1
+
+
+def test_subida_em_producao_recusa_banco_desatualizado(engine):
+    """check_schema=True: banco criado sem migrações (sem alembic_version) não sobe."""
+    from src.repositories.migrations import SchemaOutdatedError
+
+    app = create_app(WebhookConfig(SECRET, VERIFY, PHONE_NUMBER_ID), engine, check_schema=True)
+    with pytest.raises(SchemaOutdatedError):
+        with TestClient(app):
+            pass

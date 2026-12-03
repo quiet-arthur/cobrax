@@ -42,6 +42,18 @@ else
 	echo "Backup indisponível nesta versão do código — pulando."
 fi
 
+echo "==> Pausando o outbox"
+# Entre a troca do código e a migração, o código novo veria o banco velho (e
+# pararia com erro). O timer fica parado nessa janela; o trap o religa SEMPRE,
+# inclusive se o deploy falhar no meio — senão as mensagens parariam de sair.
+trap 'systemctl start cobrax-outbox.timer 2>/dev/null || true' EXIT
+systemctl stop cobrax-outbox.timer 2>/dev/null || true
+# Espera uma execução em andamento terminar (o envio não é interrompido).
+for _ in $(seq 1 60); do
+	systemctl is-active --quiet cobrax-outbox.service cobrax-hearings.service || break
+	sleep 1
+done
+
 echo "==> Código"
 as_app "git fetch -q origin main"
 TARGET="${SHA:-origin/main}"
@@ -56,6 +68,16 @@ as_app "git reset -q --hard $TARGET && git log --oneline -1"
 
 echo "==> Dependências (versões do uv.lock)"
 as_app "uv sync --locked --no-dev -q"
+
+echo "==> Migrações do banco"
+# Depois do backup (início do deploy) e antes de religar os serviços. Imprime
+# só números de revisão. Rollback para um commit anterior ao Alembic: pulado
+# (o código antigo ainda usa create_all e ignora colunas a mais).
+if [[ -f $APP/src/migrate.py ]]; then
+	as_app ".venv/bin/python -m src.migrate"
+else
+	echo "Versão sem Alembic — migrações puladas."
+fi
 
 echo "==> Serviços"
 install -m 644 "$APP"/deploy/systemd/cobrax-*.service "$APP"/deploy/systemd/cobrax-*.timer /etc/systemd/system/
