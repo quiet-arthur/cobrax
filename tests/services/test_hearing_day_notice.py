@@ -31,7 +31,7 @@ from src.domain.models import (
     OutboxMessage,
     OutboxStatus,
 )
-from src.services.hearing_replies import BUTTON_HANDLERS
+from src.services.hearing_replies import BUTTON_HANDLERS, TALK_REPLY
 from src.services.hearings import (
     DAY_REF_TYPE,
     DAY_STEPS,
@@ -269,3 +269,19 @@ def test_ver_detalhes_no_aviso_do_dia(db, ej):
     [reply] = db.query(OutboxMessage).filter_by(kind="text").all()
     assert reply.text.startswith("*Audiências de 14/12/2026*")
     assert "08:30" in reply.text and "14:00" in reply.text
+
+
+def test_falar_com_o_escritorio_no_aviso_do_dia(db, ej):
+    enqueue_notices(db, HearingNoticePlanner(ej).plan_day(NOW), now=NOW)
+    notice = db.query(HearingNotice).filter_by(condo_id=JARDIM).one()
+    msg = db.get(OutboxMessage, notice.outbox_message_id)
+    msg.status, msg.wamid, msg.sent_at = OutboxStatus.SENT, "wamid.DIA", NOW
+    db.commit()
+
+    event = MessageEvent(wamid="wamid.IN2", sender=msg.recipient, kind="button", timestamp=NOW,
+                         text="Falar com o escritório", button_payload="Falar com o escritório",
+                         context_wamid="wamid.DIA")
+    WebhookHandler(BUTTON_HANDLERS).handle(db, WebhookBatch(messages=[event]), now=NOW)
+
+    [reply] = db.query(OutboxMessage).filter_by(kind="text").all()
+    assert reply.text == TALK_REPLY

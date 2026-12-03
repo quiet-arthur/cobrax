@@ -311,3 +311,26 @@ def test_erro_do_easyjur_nao_para_as_outras_e_tenta_de_novo(db, ej):
     ej.fail_on = set()
     run(db, ej)
     assert ej.updated_ids() == [102, 101]                              # 102 não é regravada
+
+
+def test_pulado_e_depois_enviado_e_lido_conclui_e_mantem_o_historico(db, ej):
+    """O escritório cadastra o celular depois: o aviso sai, é lido, e a anotação do skip fica."""
+    notice = make_notice(db, outbox_status=None, skip_reason="sem celular", hearings=[(1, 101, "13:00")])
+    run(db, ej)
+
+    msg = OutboxMessage(
+        recipient="5567900001000", kind="template", template_name="aviso_audiencias_resumo_v1",
+        ref_type="hearing_summary", ref_id=str(notice.id), status=OutboxStatus.READ,
+        created_at=SENT, sent_at=SENT, delivered_at=DELIVERED, read_at=READ,
+    )
+    db.add(msg)
+    db.flush()
+    notice.status, notice.skip_reason = HearingNoticeStatus.QUEUED, None
+    notice.recipient, notice.recipient_source, notice.outbox_message_id = "5567900001000", "sindico", msg.id
+    db.commit()
+    run(db, ej)
+
+    step = ej.steps[101]
+    assert step["status"] == "C"
+    assert "sem celular" in step["resolucao"]                          # histórico do skip
+    assert "lido em 07/12/2026 08:15" in step["resolucao"]
