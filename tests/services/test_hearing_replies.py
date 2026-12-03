@@ -13,7 +13,13 @@ from sqlalchemy.orm import Session, sessionmaker
 from src.adapters.whatsapp_webhook import MessageEvent, WebhookBatch
 from src.domain.models import Base, HearingNotice, HearingNoticeStatus, OutboxMessage, OutboxStatus
 from src.repositories import outbox as outbox_repo
-from src.services.hearing_replies import MAX_TEXT_CHARS, TALK_REPLY, format_details, handle_hearing_button
+from src.services.hearing_replies import (
+    MAX_TEXT_CHARS,
+    TALK_REPLY,
+    format_details,
+    format_person_name,
+    handle_hearing_button,
+)
 from src.services.hearings import REF_TYPE
 from src.services.webhook_handler import WebhookHandler
 
@@ -82,7 +88,8 @@ def test_ver_detalhes_envia_a_lista_da_foto(db, summary_sent):
     assert "CONDOMINIO" not in reply.text                            # o resumo já diz qual é
     assert "0000002-22.2025.8.12.0001" in reply.text and "Unidade: Casa 99" in reply.text
     assert "Horário a confirmar" in reply.text                       # hora 00:00 na agenda
-    assert reply.text.index("CICLANO SOUZA") < reply.text.index("BELTRANO")  # ordem do resumo
+    assert reply.text.index("Ciclano Souza") < reply.text.index("Beltrano")  # ordem do resumo
+    assert "Parte contrária: Beltrano da Silva" in reply.text        # nome próprio, não CAIXA ALTA
 
 
 def test_falar_com_o_escritorio_confirma_o_retorno(db, summary_sent):
@@ -108,3 +115,28 @@ def test_lista_longa_e_quebrada_em_partes():
     assert len(parts) > 1
     assert all(len(p) <= MAX_TEXT_CHARS for p in parts)
     assert parts[-1].endswith("L.R Advocacia")
+
+
+# ── Nome da parte contrária: só as iniciais maiúsculas ────────────────────────
+
+@pytest.mark.parametrize("raw, expected", [
+    ("CICLANO SOUZA", "Ciclano Souza"),
+    ("BELTRANO DA SILVA", "Beltrano da Silva"),                  # partículas ficam minúsculas
+    ("FULANO DE TAL DOS SANTOS E SOUZA", "Fulano de Tal dos Santos e Souza"),
+    ("DA SILVA FULANO", "Da Silva Fulano"),                     # ...menos no começo do nome
+    ("JOÃO DE ASSUNÇÃO ÁVILA", "João de Assunção Ávila"),        # acentos
+    ("ANA-MARIA D'AVILA", "Ana-Maria D'Avila"),                 # hífen e apóstrofo
+    ("  FULANO   DE  TAL ", "Fulano de Tal"),                   # espaços extras
+    ("Fulano de TAL", "Fulano de Tal"),                         # já misturado
+    ("EXEMPLO COMERCIO LTDA ME", "Exemplo Comercio Ltda ME"),   # siglas de empresa
+    ("EXEMPLO INDUSTRIA S/A", "Exemplo Industria S/A"),
+    ("EXEMPLO SERVICOS EIRELI EPP", "Exemplo Servicos EIRELI EPP"),
+])
+def test_format_person_name(raw, expected):
+    assert format_person_name(raw) == expected
+
+
+def test_outros_campos_nao_mudam():
+    [text] = format_details(datetime.date(2026, 12, 14), [HEARINGS[1]])
+    assert "Vara: 7ª VARA DO JUIZADO" in text                        # só a parte contrária muda
+    assert "Unidade: Casa 99" in text
