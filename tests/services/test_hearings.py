@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from src.domain.models import Base, HearingNotice, HearingNoticeStatus, OutboxMessage
 from src.services.hearings import (
+    DAY_STEPS,
     REF_TYPE,
     STEP_COMUNICAR_CONCILIACAO as CONC,
     TEST_SOURCE,
@@ -380,6 +381,7 @@ class TestRunHearingsDestino:
         fake = _FakeEasyJurClient(ej)
         monkeypatch.setattr(cobrax_main, "EasyJurClient", fake)
         monkeypatch.setitem(cobrax_main.EASYJUR_CONFIG, "api_token", "token-falso")
+        monkeypatch.setitem(cobrax_main.HEARINGS_CONFIG, "easyjur_writeback", False)   # independe do .env local
         return fake
 
     def test_sem_destino_configurado_nao_enfileira(self, db, client):
@@ -411,3 +413,50 @@ class TestRunHearingsDestino:
         assert ok is True
         assert "destino NÃO configurado" in capsys.readouterr().out
         assert db.query(OutboxMessage).count() == 0
+
+
+class TestRunHearingsDiaEWriteback:
+    """Integração do main: aviso do dia (--hearings-day) e write-back no fim de cada execução."""
+
+    @pytest.fixture()
+    def client(self, monkeypatch, ej):
+        fake = _FakeEasyJurClient(ej)
+        monkeypatch.setattr(cobrax_main, "EasyJurClient", fake)
+        monkeypatch.setitem(cobrax_main.EASYJUR_CONFIG, "api_token", "token-falso")
+        return fake
+
+    @pytest.fixture()
+    def writebacks(self, monkeypatch) -> list[dict]:
+        calls: list[dict] = []
+
+        class SpyReconciler:
+            def __init__(self, easyjur, *, enabled):
+                calls.append({"enabled": enabled})
+
+            def run(self, db, now=None):
+                calls[-1]["ran"] = True
+
+        monkeypatch.setattr(cobrax_main, "WritebackReconciler", SpyReconciler)
+        return calls
+
+    def test_aviso_do_dia_le_so_as_etapas_do_dia(self, db, client, ej, writebacks):
+        ok = cobrax_main.run_hearings(
+            db, day=True, now=datetime.datetime(2026, 12, 10, 7, 0), test_recipient="(67) 90000-9999",
+        )
+        assert ok is True
+        assert {q["subprazo"] for q in ej.agenda_queries} == set(DAY_STEPS)
+
+    def test_write_back_roda_depois_de_enfileirar_com_o_interruptor_do_env(self, db, client, writebacks):
+        cobrax_main.run_hearings(
+            db, today=TODAY, test_recipient="(67) 90000-9999", easyjur_writeback=True,
+        )
+        assert writebacks == [{"enabled": True, "ran": True}]
+
+    def test_write_back_desligado_por_padrao(self, db, client, writebacks, monkeypatch):
+        monkeypatch.setitem(cobrax_main.HEARINGS_CONFIG, "easyjur_writeback", False)
+        cobrax_main.run_hearings(db, today=TODAY, test_recipient="(67) 90000-9999")
+        assert writebacks[0]["enabled"] is False
+
+    def test_dry_run_nao_roda_write_back(self, db, client, writebacks):
+        cobrax_main.run_hearings(db, dry_run=True, today=TODAY, test_recipient="", send_to_sindicos=False)
+        assert writebacks == []

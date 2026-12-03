@@ -3,6 +3,7 @@ test_easyjur_client.py — Testes do EasyJurClient.
 
 HTTP interceptado com httpx.MockTransport: nenhuma chamada sai para a API real.
 """
+import json
 from collections.abc import Callable
 
 import httpx
@@ -91,3 +92,36 @@ def test_falha_de_rede_levanta_easyjur_error():
     client, _ = make_client(handler)
     with pytest.raises(EasyJurError):
         client.get_pessoa(1)
+
+
+# ── Escrita (write-back nas etapas) ──────────────────────────────────────────
+
+def test_update_agenda_faz_put_parcial_e_devolve_o_item():
+    client, calls = make_client(lambda r: httpx.Response(200, json={"data": {"id": 9, "status": "C"}}))
+
+    result = client.update_agenda(9, status="C", resolucao="<p>ok</p>")
+
+    assert result == {"id": 9, "status": "C"}
+    assert calls[0].method == "PUT"
+    assert calls[0].url.path == "/api/v1/agenda/9"
+    assert json.loads(calls[0].content) == {"status": "C", "resolucao": "<p>ok</p>"}   # só o que foi passado
+
+
+def test_update_agenda_ignora_campos_none():
+    client, calls = make_client(lambda r: httpx.Response(200, json={"data": {"id": 9}}))
+    client.update_agenda(9, status=None, resolucao="<p>nota</p>")
+    assert json.loads(calls[0].content) == {"resolucao": "<p>nota</p>"}
+
+
+def test_update_agenda_com_erro_levanta_easyjur_error():
+    client, _ = make_client(lambda r: httpx.Response(422, json={"errors": [{"message": "campo inválido"}]}))
+    with pytest.raises(EasyJurError, match="PUT /agenda/9 → HTTP 422: campo inválido") as e:
+        client.update_agenda(9, status="C")
+    assert e.value.status_code == 422
+
+
+def test_update_agenda_429_tenta_de_novo_uma_vez():
+    responses = iter([httpx.Response(429), httpx.Response(200, json={"data": {"id": 9}})])
+    client, calls = make_client(lambda r: next(responses))
+    client.update_agenda(9, resolucao="x")
+    assert [c.method for c in calls] == ["PUT", "PUT"]

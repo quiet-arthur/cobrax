@@ -16,6 +16,8 @@ Flags:
                    sincronizar. É o que o agendador do servidor executa.
   --hearings     : Enfileira os avisos de audiência devidos hoje (agenda do
                    EasyJur → outbox). Com --dry-run, só lista quem receberia o quê.
+  --hearings-day : Enfileira os avisos do DIA da audiência (etapa "Comunicar
+                   cliente 2)"); aceita --dry-run. Ambos rodam o write-back.
   (sem flags)    : Sincroniza dados apenas, sem notificações
 """
 
@@ -35,6 +37,7 @@ from src.adapters.evolution_client import EvolutionAPIClient
 from src.config.settings import CLOUD_API_CONFIG, EASYJUR_CONFIG, EVOLUTION_CONFIG, HEARINGS_CONFIG
 from src.repositories.database import SessionLocal, engine
 from src.repositories.migrations import SchemaOutdatedError, ensure_schema_current
+from src.services.easyjur_writeback import WritebackReconciler
 from src.services.hearings import (
     HearingNoticePlanner,
     enqueue_notices,
@@ -201,11 +204,18 @@ def run_hearings(
     dry_run: bool = False,
     today: datetime.date | None = None,
     *,
+    day: bool = False,
+    now: datetime.datetime | None = None,
     test_recipient: str | None = None,
     send_to_sindicos: bool | None = None,
+    easyjur_writeback: bool | None = None,
 ) -> bool:
     """
     Avisos de audiência: EasyJur → outbox. Retorna False em erro de configuração/API.
+
+    day=False: resumo (aviso 1, --hearings). day=True: aviso do dia (aviso 2,
+    --hearings-day). Depois de enfileirar, roda o write-back no EasyJur (se
+    EASYJUR_WRITEBACK=sim); no dry-run, não.
 
     O destino vem de HEARINGS_CONFIG (os parâmetros existem para os testes):
     número de teste definido → tudo vai para ele; senão só envia aos síndicos
@@ -218,6 +228,8 @@ def run_hearings(
         test_recipient = HEARINGS_CONFIG["test_recipient"]
     if send_to_sindicos is None:
         send_to_sindicos = HEARINGS_CONFIG["send_to_sindicos"]
+    if easyjur_writeback is None:
+        easyjur_writeback = HEARINGS_CONFIG["easyjur_writeback"]
 
     test_phone: str | None = None
     if test_recipient:
@@ -232,32 +244,39 @@ def run_hearings(
             "ou HEARINGS_SEND_TO_SINDICOS=sim (envio real). Nada foi enfileirado."
         )
         return False
-    today = today or datetime.date.today()
-    try:
-        with EasyJurClient(EASYJUR_CONFIG["api_token"], base_url=EASYJUR_CONFIG["base_url"]) as ej:
-            planned = HearingNoticePlanner(ej).plan(today)
-    except EasyJurError as e:
-        logging.error(f"[Audiências] Falha ao consultar o EasyJur: {e}")
-        return False
+    now = now or datetime.datetime.now()
+    today = today or now.date()
+    label = "Avisos do dia" if day else "Avisos de audiência"
+    with EasyJurClient(EASYJUR_CONFIG["api_token"], base_url=EASYJUR_CONFIG["base_url"]) as ej:
+        try:
+            planner = HearingNoticePlanner(ej)
+            planned = planner.plan_day(now) if day else planner.plan(today)
+        except EasyJurError as e:
+            logging.error(f"[Audiências] Falha ao consultar o EasyJur: {e}")
+            return False
 
-    if dry_run:
-        mode = f"MODO TESTE: tudo iria para +{test_phone}" if test_phone else (
-            "envio real aos síndicos" if send_to_sindicos else "destino NÃO configurado")
-        print(f"=== Avisos de audiência devidos em {today:%d/%m/%Y} [DRY-RUN, nada foi gravado] ===")
-        print(f"=== {mode} ===")
-        print(format_plan(planned))     # mostra quem receberia de verdade
-        return True
+        if dry_run:
+            mode = f"MODO TESTE: tudo iria para +{test_phone}" if test_phone else (
+                "envio real aos síndicos" if send_to_sindicos else "destino NÃO configurado")
+            print(f"=== {label} devidos em {today:%d/%m/%Y} [DRY-RUN, nada foi gravado] ===")
+            print(f"=== {mode} ===")
+            print(format_plan(planned))     # mostra quem receberia de verdade
+            return True
 
-    if test_phone:
-        redirect_to_test_recipient(planned, test_phone)
-        logging.warning(f"[Audiências] MODO TESTE: {len(planned)} aviso(s) redirecionado(s) para o número de teste.")
-    else:
-        # A troca teste → real acontece no .env do servidor, fora do git: esta
-        # linha no journal é o registro de quando o envio real passou a valer.
-        logging.warning(f"[Audiências] MODO REAL: {len(planned)} aviso(s) para os síndicos.")
+        if test_phone:
+            redirect_to_test_recipient(planned, test_phone)
+            logging.warning(f"[Audiências] MODO TESTE: {len(planned)} aviso(s) redirecionado(s) para o número de teste.")
+        else:
+            # A troca teste → real acontece no .env do servidor, fora do git: esta
+            # linha no journal é o registro de quando o envio real passou a valer.
+            logging.warning(f"[Audiências] MODO REAL: {len(planned)} aviso(s) para os síndicos.")
 
-    summary = enqueue_notices(db, planned)
-    logging.info(f"=== Avisos de audiência | {summary} ===")
+        summary = enqueue_notices(db, planned)
+        logging.info(f"=== {label} | {summary} ===")
+
+        # Write-back dos avisos anteriores (lidos, não lidos, pulados). Erros por
+        # etapa ficam no log e são tentados de novo na próxima execução.
+        WritebackReconciler(ej, enabled=easyjur_writeback).run(db)
     return True
 
 
@@ -279,8 +298,8 @@ def main() -> None:
         # Código de saída ≠ 0 aparece como falha no systemd/cron do servidor
         sys.exit(0 if ok else 1)
 
-    if "--hearings" in sys.argv:
-        ok = run_hearings(db, dry_run="--dry-run" in sys.argv)
+    if "--hearings" in sys.argv or "--hearings-day" in sys.argv:
+        ok = run_hearings(db, dry_run="--dry-run" in sys.argv, day="--hearings-day" in sys.argv)
         db.close()
         sys.exit(0 if ok else 1)
 

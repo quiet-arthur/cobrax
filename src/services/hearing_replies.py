@@ -1,7 +1,8 @@
 """
 Respostas aos botões do resumo de audiências
 --------------------------------------------
-Handler registrado no webhook para ref_type="hearing_summary". O clique num
+Handler registrado no webhook para os dois avisos de audiência (BUTTON_HANDLERS):
+o resumo (ref_type="hearing_summary") e o aviso do dia ("hearing_day"). O clique num
 botão de template abre a janela de 24h da Meta, então a resposta pode ser
 texto livre — ela é enfileirada no outbox (nada é enviado direto daqui).
 
@@ -21,7 +22,7 @@ from sqlalchemy.orm import Session
 from src.domain.models import InboundMessage, OutboxMessage
 from src.repositories import hearing_notices as notices_repo
 from src.repositories import outbox as outbox_repo
-from src.services.hearings import normalize_name
+from src.services.hearings import DAY_REF_TYPE, REF_TYPE, normalize_name
 
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,14 @@ def handle_hearing_button(db: Session, inbound: InboundMessage, original: Outbox
         logger.error(f"[Audiências] Aviso {original.ref_id} do outbox {original.id} não encontrado.")
         return
     _reply(db, inbound, format_details(notice.hearing_date, notice.hearings), kind="details")
+
+
+# Mapa ref_type → handler, usado pelo webhook (src/api/app.py). Os dois avisos
+# guardam a "foto" das audiências em hearing_notices: o mesmo handler serve.
+BUTTON_HANDLERS: dict = {
+    REF_TYPE: handle_hearing_button,
+    DAY_REF_TYPE: handle_hearing_button,
+}
 
 
 def format_details(hearing_date, hearings: list[dict]) -> list[str]:
