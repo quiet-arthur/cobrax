@@ -165,10 +165,11 @@ def test_0003_cria_conversas_encerradas_para_quem_ja_escreveu(engine):
 
     with engine.connect() as conn:
         rows = conn.execute(text(
-            "SELECT contact, display_name, status, last_inbound_at FROM conversations ORDER BY contact"
+            "SELECT contact, display_name, status, last_inbound_at, read_up_to_at FROM conversations ORDER BY contact"
         )).all()
     assert [(r[0], r[1], r[2]) for r in rows] == [
         ("5567900000001", "Fulano de Tal", "closed"),
         ("5567900000002", None, "closed"),
     ]
     assert rows[0][3].startswith("2026-12-02 09:00:00")
+    assert rows[0][4] == rows[0][3]          # histórico entra como lido (revisão do #14)

@@ -87,8 +87,17 @@ class TestTouchInbound:
         later = NOW + datetime.timedelta(days=2)
         inbound(db, at=later)
         assert conv.status == ConversationStatus.OPEN
-        assert conv.opened_at == later
         assert conv.closed_at is None
+
+    def test_reabertura_por_mensagem_atrasada_usa_agora(self, db):
+        inbound(db)
+        conv = conversation(db)
+        closed_at = NOW + datetime.timedelta(hours=2)
+        conv.status, conv.closed_at = ConversationStatus.CLOSED, closed_at
+        arrival = closed_at + datetime.timedelta(minutes=5)
+        conversations_repo.touch_inbound(db, contact=CONTACT, name=None,
+                                         at=closed_at - datetime.timedelta(minutes=2), now=arrival)
+        assert conv.opened_at == arrival
 
     def test_mensagem_nova_mantem_conversa_em_espera(self, db):
         inbound(db)
@@ -162,6 +171,19 @@ class TestReply:
             svc.reply(db, user_email=USER, conversation_id=conv.id, text="Oi",
                       now=NOW + datetime.timedelta(hours=25))
         assert db.query(OutboxMessage).count() == 0
+
+    def test_janela_quase_fechando_recusa(self, db):
+        """Revisão do #14: retentativas levam até ~15 min; perto do fim, a Meta recusaria."""
+        inbound(db)
+        almost = NOW + svc.SERVICE_WINDOW - svc.REPLY_SAFETY_MARGIN + datetime.timedelta(seconds=1)
+        with pytest.raises(svc.WindowClosed, match="fechando"):
+            svc.reply(db, user_email=USER, conversation_id=conversation(db).id, text="Oi", now=almost)
+        assert db.query(OutboxMessage).count() == 0
+
+    def test_janela_com_folga_aceita(self, db):
+        inbound(db)
+        ok_time = NOW + svc.SERVICE_WINDOW - svc.REPLY_SAFETY_MARGIN - datetime.timedelta(seconds=1)
+        svc.reply(db, user_email=USER, conversation_id=conversation(db).id, text="Oi", now=ok_time)
 
     @pytest.mark.parametrize("text", ["", "   ", "x" * (svc.MAX_TEXT_LEN + 1)])
     def test_texto_vazio_ou_longo_demais_recusado(self, db, text):
@@ -269,12 +291,22 @@ class TestList:
         result = svc.list_conversations(db, status=ConversationStatus.OPEN, unread_only=True, now=NOW)
         assert [c.contact for c in result] == [CONTACT]
 
-    @pytest.mark.parametrize("q", ["fulano", "0001", "FULANO DE"])
+    @pytest.mark.parametrize("q", ["fulano", "0001", "FULANO DE", "+55 (67) 90000-0001", "67 90000"])
     def test_busca_por_nome_ou_numero(self, db, q):
         inbound(db, sender=CONTACT, name="Fulano de Tal")
         inbound(db, sender=OTHER, name="Beltrano")
         result = svc.list_conversations(db, status=ConversationStatus.OPEN, q=q, now=NOW)
         assert [c.contact for c in result] == [CONTACT]
+
+    def test_busca_so_com_simbolos_nao_traz_tudo(self, db):
+        inbound(db, sender=CONTACT, name="Fulano")
+        assert svc.list_conversations(db, status=ConversationStatus.OPEN, q="(-)", now=NOW) == []
+
+    def test_limite_traz_as_mais_recentes(self, db):
+        for n in range(5):
+            inbound(db, sender=f"55679000001{n:02d}", at=NOW + datetime.timedelta(minutes=n))
+        result = svc.list_conversations(db, status=ConversationStatus.OPEN, now=NOW, limit=2)
+        assert [c.contact for c in result] == ["5567900000104", "5567900000103"]
 
     def test_traz_a_janela_de_cada_conversa(self, db):
         inbound(db)

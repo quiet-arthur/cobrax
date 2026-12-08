@@ -140,3 +140,30 @@ def test_outros_campos_nao_mudam():
     [text] = format_details(datetime.date(2026, 12, 14), [HEARINGS[1]])
     assert "Vara: 7ª VARA DO JUIZADO" in text                        # só a parte contrária muda
     assert "Unidade: Casa 99" in text
+
+
+
+
+# ── Retorno: resolvido sem humano? (painel de atendimento) ───────────────────
+
+def _inbound(db, label: str, wamid: str):
+    from src.domain.models import InboundMessage
+    msg = InboundMessage(wamid=wamid, sender=SINDICO, kind="button", text=label, button_payload=label,
+                         context_wamid="wamid.OUT", sent_at=NOW, received_at=NOW)
+    db.add(msg)
+    db.flush()
+    return msg
+
+
+def test_ver_detalhes_e_resolvido_automaticamente(db, summary_sent):
+    assert handle_hearing_button(db, _inbound(db, "Ver detalhes", "wamid.A1"), summary_sent) is True
+
+
+@pytest.mark.parametrize("label", ["Falar com o escritório", "Botão estranho"])
+def test_outros_botoes_pedem_atendimento(db, summary_sent, label):
+    assert handle_hearing_button(db, _inbound(db, label, "wamid.A2"), summary_sent) is False
+
+
+def test_aviso_nao_encontrado_pede_atendimento(db, summary_sent):
+    summary_sent.ref_id = "999999"
+    assert handle_hearing_button(db, _inbound(db, "Ver detalhes", "wamid.A3"), summary_sent) is False

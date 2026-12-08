@@ -398,3 +398,25 @@ class TestSendNow:
         db.refresh(msg)
         assert msg.status == OutboxStatus.PENDING
         assert msg.next_attempt_at == NOW + BACKOFF_BASE
+
+
+class TestSendNowSessaoLimpa:
+    def test_recusa_sessao_com_alteracoes_nao_gravadas(self, db):
+        """Revisão do #14: um rollback dentro do send_now apagaria a resposta e a auditoria."""
+        msg = outbox_repo.enqueue_text(db, recipient=TO, text="Resposta", now=NOW)   # sem commit
+        client = FakeClient()
+        with pytest.raises(RuntimeError, match="commit"):
+            OutboxSender(client).send_now(db, msg.id, now=NOW)
+        assert msg in db.new or db.get(OutboxMessage, msg.id) is not None
+        assert client.calls == []
+
+
+class TestConsultasPorContato:
+    def test_lista_e_ultima_por_destinatario(self, db):
+        a = enqueue(db, now=NOW)
+        b = enqueue(db, now=NOW + datetime.timedelta(minutes=1))
+        enqueue(db, recipient="5567900000009")
+        assert [m.id for m in outbox_repo.list_by_recipient(db, TO)] == [a.id, b.id]
+        assert outbox_repo.last_by_recipients(db, [TO, "5567900000009", "5500000000000"]).keys() == {
+            TO, "5567900000009"}
+        assert outbox_repo.last_by_recipients(db, [TO])[TO].id == b.id
