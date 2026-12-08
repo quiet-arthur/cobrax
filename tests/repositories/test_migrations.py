@@ -140,3 +140,35 @@ def test_0002_avisos_existentes_viram_resumo(engine):
 
     with engine.connect() as conn:
         assert conn.execute(text("SELECT kind, writeback FROM hearing_notices")).one() == ("resumo", None)
+
+
+def test_0003_cria_conversas_encerradas_para_quem_ja_escreveu(engine):
+    from alembic import command
+
+    from src.repositories.migrations import _config
+
+    cfg = _config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.upgrade(cfg, "0002")
+        for wamid, sender, name, at in [
+            ("w1", "5567900000001", "Fulano", "2026-12-01 08:00:00.000000"),
+            ("w2", "5567900000001", "Fulano de Tal", "2026-12-02 09:00:00.000000"),
+            ("w3", "5567900000002", None, "2026-12-03 10:00:00.000000"),
+        ]:
+            conn.execute(text(
+                "INSERT INTO inbound_messages (wamid, sender, sender_name, kind, text, sent_at, received_at) "
+                "VALUES (:w, :s, :n, 'text', 'oi', :at, :at)"
+            ), {"w": wamid, "s": sender, "n": name, "at": at})
+
+    upgrade_to_head(engine)
+
+    with engine.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT contact, display_name, status, last_inbound_at FROM conversations ORDER BY contact"
+        )).all()
+    assert [(r[0], r[1], r[2]) for r in rows] == [
+        ("5567900000001", "Fulano de Tal", "closed"),
+        ("5567900000002", None, "closed"),
+    ]
+    assert rows[0][3].startswith("2026-12-02 09:00:00")

@@ -143,3 +143,40 @@ def test_clique_sem_contexto_conhecido_so_grava(db):
     handler.handle(db, WebhookBatch(messages=[_button(context="wamid.DESCONHECIDO")]), now=NOW)
     assert calls == []
     assert db.query(InboundMessage).one().outbox_message_id is None
+
+
+# ── Conversas do painel ───────────────────────────────────────────────────────
+
+def _text(wamid: str = "wamid.TXT", text: str = "Preciso de ajuda", at: datetime.datetime = NOW) -> MessageEvent:
+    return MessageEvent(wamid=wamid, sender=TO, kind="text", timestamp=at, text=text,
+                        sender_name="Fulano de Tal")
+
+
+def test_mensagem_recebida_abre_conversa(db):
+    from src.domain.models import Conversation, ConversationStatus
+
+    WebhookHandler().handle(db, WebhookBatch(messages=[_text()]), now=NOW)
+
+    conv = db.query(Conversation).one()
+    assert conv.contact == TO
+    assert conv.status == ConversationStatus.OPEN
+    assert conv.last_inbound_at == NOW
+    assert conv.display_name == "Fulano de Tal"
+
+
+def test_reentrega_nao_duplica_conversa(db):
+    from src.domain.models import Conversation
+
+    handler = WebhookHandler()
+    handler.handle(db, WebhookBatch(messages=[_text()]), now=NOW)
+    handler.handle(db, WebhookBatch(messages=[_text()]), now=NOW)
+    assert db.query(Conversation).count() == 1
+
+
+def test_log_nao_grava_texto_nem_numero_completo(db, caplog):
+    import logging
+
+    with caplog.at_level(logging.INFO):
+        WebhookHandler().handle(db, WebhookBatch(messages=[_text(text="Meu CPF é 000")]), now=NOW)
+    assert "Meu CPF" not in caplog.text
+    assert TO not in caplog.text
