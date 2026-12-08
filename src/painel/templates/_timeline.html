@@ -1,0 +1,15 @@
+<div hidden data-window-open="{{ '1' if window.open else '0' }}"></div>
+{% for item in timeline %}
+  <div class="msg {{ item.direction }}">
+    <div class="bubble">{{ item.text }}</div>
+    <div class="meta small muted">
+      {{ item.at | when }}
+      {% if item.direction == 'out' %}
+        · {{ user_names.get(item.sent_by, item.sent_by) if item.sent_by else 'automático' }}
+        · <span class="st {{ item.status }}">{{ out_labels.get(item.status, item.status) }}</span>
+      {% endif %}
+    </div>
+  </div>
+{% else %}
+  <p class="muted small">Sem mensagens.</p>
+{% endfor %}

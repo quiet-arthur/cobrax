@@ -1,0 +1,19 @@
+<ul class="conv-list" data-unread-total="{{ unread_total }}">
+{% for c in conversations %}
+  <li class="{{ 'selected' if c.id == selected_id else '' }} {{ 'unread' if c.unread else '' }}">
+    <a href="/conversas?aba={{ aba }}{% if q %}&amp;q={{ q | urlencode }}{% endif %}{% if nao_lidas %}&amp;nao_lidas=true{% endif %}&amp;c={{ c.id }}">
+      <span class="row">
+        <strong class="name">{{ c.display_name or (c.contact | phone) }}</strong>
+        <span class="muted small">{{ c.last_message_at | when }}</span>
+      </span>
+      <span class="row">
+        <span class="preview muted small">{{ c.last_message_preview }}</span>
+        {% if c.unread %}<span class="badge" title="Não lida">●</span>{% endif %}
+        <span class="dot {{ 'open' if c.window.open else 'closed' }}" title="{{ 'Janela aberta' if c.window.open else 'Janela fechada' }}"></span>
+      </span>
+    </a>
+  </li>
+{% else %}
+  <li class="muted small empty-list">Nenhuma conversa.</li>
+{% endfor %}
+</ul>

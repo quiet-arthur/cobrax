@@ -90,6 +90,14 @@ systemctl enable --now cobrax-backup.timer >/dev/null
 # (systemctl enable --now cobrax-hearings.timer / cobrax-hearings-day.timer).
 systemctl enable cobrax-webhook.service >/dev/null
 systemctl restart cobrax-webhook.service
+# Painel: instalado sempre, mas ligado só de propósito, depois de configurar o
+# .env (sudo systemctl enable --now cobrax-painel). Uma vez ligado, é reiniciado
+# em todo deploy e entra no teste de saúde.
+PAINEL=0
+if systemctl is-enabled --quiet cobrax-painel.service 2>/dev/null; then
+	systemctl restart cobrax-painel.service
+	PAINEL=1
+fi
 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
 systemctl reload caddy
 
@@ -109,12 +117,20 @@ else
 fi
 
 echo "==> Saúde"
-for _ in $(seq 1 20); do
-	if curl -fs http://127.0.0.1:8000/health >/dev/null 2>&1; then
-		echo "webhook: ok"
-		exit 0
-	fi
-	sleep 0.5
-done
-echo "webhook NÃO respondeu — veja: journalctl -u cobrax-webhook -n 50" >&2
-exit 1
+healthy() {   # $1 = nome, $2 = porta
+	for _ in $(seq 1 20); do
+		if curl -fs "http://127.0.0.1:$2/health" >/dev/null 2>&1; then
+			echo "$1: ok"
+			return 0
+		fi
+		sleep 0.5
+	done
+	echo "$1 NÃO respondeu — veja: journalctl -u cobrax-$1 -n 50" >&2
+	return 1
+}
+healthy webhook 8000
+if [[ $PAINEL == 1 ]]; then
+	healthy painel 8001
+else
+	echo "painel: não ligado (sudo systemctl enable --now cobrax-painel depois de configurar o .env)"
+fi
