@@ -128,6 +128,9 @@ class OutboxMessage(Base):
     read_at = Column(DateTime, nullable=True)
     failed_at = Column(DateTime, nullable=True)
 
+    # Quem enviou pelo painel de atendimento (e-mail); vazio = envio automático
+    sent_by = Column(String, nullable=True)
+
 
 class InboundMessage(Base):
     """
@@ -223,3 +226,67 @@ class HearingNotice(Base):
 
     created_at = Column(DateTime, nullable=False)
     updated_at = Column(DateTime, nullable=False)
+
+
+# ── Painel de atendimento ─────────────────────────────────────────────────────
+
+class ConversationStatus:
+    """
+    - open:    em andamento (aparece na aba principal do painel).
+    - on_hold: em espera (aguardando algo do escritório ou do contato).
+    - closed:  encerrada. Uma mensagem nova do contato REABRE a conversa.
+    """
+    OPEN = "open"
+    ON_HOLD = "on_hold"
+    CLOSED = "closed"
+
+    ALL: frozenset[str] = frozenset({OPEN, ON_HOLD, CLOSED})
+
+
+class Conversation(Base):
+    """
+    Estado de atendimento de UM contato (número) no painel.
+
+    As mensagens em si continuam em inbound_messages / outbox_messages, ligadas
+    pelo número; aqui fica só o que o painel decide (status, o que já foi lido).
+    Criada/reaberta pelo webhook quando o contato escreve.
+    """
+    __tablename__ = "conversations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    contact = Column(String, unique=True, nullable=False, index=True)   # E.164 sem '+'
+    display_name = Column(String, nullable=True)                        # nome do perfil no WhatsApp
+    status = Column(String, nullable=False, index=True)                 # ConversationStatus
+
+    last_inbound_at = Column(DateTime, nullable=True)   # última mensagem DO CONTATO (janela de 24 h)
+    read_up_to_at = Column(DateTime, nullable=True)     # escritório leu tudo até aqui
+
+    opened_at = Column(DateTime, nullable=False)
+    closed_at = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, nullable=False)
+
+
+class PainelUser(Base):
+    """Quem pode entrar no painel (além de ter conta Google do domínio do escritório)."""
+    __tablename__ = "painel_users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String, unique=True, nullable=False, index=True)    # sempre minúsculo
+    name = Column(String, nullable=True)
+    active = Column(Boolean, nullable=False, default=True, server_default="1")
+    created_at = Column(DateTime, nullable=False)
+
+
+class PainelAudit(Base):
+    """
+    Trilha de auditoria do painel: quem fez o quê, quando. Não guarda o texto
+    das mensagens (esse fica no outbox, com sent_by).
+    """
+    __tablename__ = "painel_audit"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_email = Column(String, nullable=False, index=True)
+    action = Column(String, nullable=False)                 # ex: "reply", "status:closed", "login"
+    conversation_id = Column(Integer, ForeignKey("conversations.id"), nullable=True)
+    detail = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False)

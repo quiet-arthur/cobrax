@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from src.adapters.whatsapp_webhook import MessageEvent, WebhookBatch
 from src.domain.models import InboundMessage, OutboxMessage
+from src.repositories import conversations as conversations_repo
 from src.repositories import inbound as inbound_repo
 from src.repositories import outbox as outbox_repo
 from src.services.outbox_sender import apply_status_update
@@ -106,10 +107,13 @@ class WebhookHandler:
             received_at=now,
         ))
         summary.messages_stored += 1
-        logger.info(
-            f"[Webhook] Mensagem de {event.sender} ({event.kind})"
-            + (f": '{event.text}'" if event.text else "")
+        # Painel de atendimento: cria a conversa ou reabre a encerrada.
+        conversations_repo.touch_inbound(
+            db, contact=event.sender, name=event.sender_name, at=event.timestamp, now=now
         )
+        # Sem texto e sem número completo no journal (dados pessoais): o
+        # conteúdo fica no banco e é lido pelo painel.
+        logger.info(f"[Webhook] Mensagem recebida ({event.kind}) de …{event.sender[-4:]}")
 
         if event.kind not in BUTTON_KINDS or original is None:
             return

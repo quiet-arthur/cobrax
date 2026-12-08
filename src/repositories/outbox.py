@@ -9,7 +9,7 @@ uma notificação de cobrança e o seu registro no outbox na MESMA transação).
 import datetime
 import logging
 
-from sqlalchemy import or_
+from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 
 from src.domain.models import OutboxMessage, OutboxStatus
@@ -59,6 +59,7 @@ def enqueue_text(
     dedupe_key: str | None = None,
     ref_type: str | None = None,
     ref_id: str | None = None,
+    sent_by: str | None = None,
     now: datetime.datetime | None = None,
 ) -> OutboxMessage | None:
     """
@@ -73,6 +74,7 @@ def enqueue_text(
         dedupe_key=dedupe_key,
         ref_type=ref_type,
         ref_id=ref_id,
+        sent_by=sent_by,
         now=now,
     )
 
@@ -101,6 +103,43 @@ def claim_due(
         .limit(limit)
         .all()
     )
+
+
+def claim(db: Session, msg_id: int, *, now: datetime.datetime) -> bool:
+    """
+    Reserva UMA mensagem para envio de forma atômica: só um processo vence.
+
+    O painel envia na hora e o timer do outbox roda a cada 30 s; os dois podem
+    olhar a mesma mensagem 'pending'. Um único UPDATE condicional decide quem
+    envia (no SQLite, escritas são serializadas): quem recebe rowcount 0 perdeu
+    e não envia. Faz flush, não commit — o sender comita antes de chamar a API.
+
+    Returns:
+        True se esta chamada reservou a mensagem (status → 'sending').
+    """
+    result = db.execute(
+        update(OutboxMessage)
+        .where(
+            OutboxMessage.id == msg_id,
+            OutboxMessage.status == OutboxStatus.PENDING,
+            or_(
+                OutboxMessage.next_attempt_at.is_(None),
+                OutboxMessage.next_attempt_at <= now,
+            ),
+        )
+        .values(
+            status=OutboxStatus.SENDING,
+            sending_at=now,
+            attempts=OutboxMessage.attempts + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        return False
+    msg = db.get(OutboxMessage, msg_id)
+    if msg is not None:
+        db.refresh(msg)
+    return True
 
 
 def recover_stale_sending(
