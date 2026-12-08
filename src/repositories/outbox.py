@@ -9,7 +9,7 @@ uma notificação de cobrança e o seu registro no outbox na MESMA transação).
 import datetime
 import logging
 
-from sqlalchemy import or_, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from src.domain.models import OutboxMessage, OutboxStatus
@@ -180,6 +180,40 @@ def recover_stale_sending(
 def get_by_wamid(db: Session, wamid: str) -> OutboxMessage | None:
     """Localiza a mensagem pelo id devolvido pela Meta (usado pelo webhook)."""
     return db.query(OutboxMessage).filter(OutboxMessage.wamid == wamid).one_or_none()
+
+
+def list_by_recipient(db: Session, recipient: str) -> list[OutboxMessage]:
+    """Mensagens para o contato, da mais antiga para a mais nova."""
+    return (
+        db.query(OutboxMessage)
+        .filter(OutboxMessage.recipient == recipient)
+        .order_by(OutboxMessage.created_at, OutboxMessage.id)
+        .all()
+    )
+
+
+def last_by_recipients(db: Session, recipients: list[str]) -> dict[str, OutboxMessage]:
+    """Última mensagem para cada contato, numa consulta só (lista do painel)."""
+    if not recipients:
+        return {}
+    ranked = (
+        select(
+            OutboxMessage.id,
+            func.row_number().over(
+                partition_by=OutboxMessage.recipient,
+                order_by=(OutboxMessage.created_at.desc(), OutboxMessage.id.desc()),
+            ).label("rn"),
+        )
+        .where(OutboxMessage.recipient.in_(recipients))
+        .subquery()
+    )
+    rows = (
+        db.query(OutboxMessage)
+        .join(ranked, ranked.c.id == OutboxMessage.id)
+        .filter(ranked.c.rn == 1)
+        .all()
+    )
+    return {m.recipient: m for m in rows}
 
 
 # ── Private ───────────────────────────────────────────────────────────────────

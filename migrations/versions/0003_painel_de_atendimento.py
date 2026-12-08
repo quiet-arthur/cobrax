@@ -8,8 +8,8 @@ Create Date: 2026-12-08
 - painel_users: quem pode entrar no painel.
 - painel_audit: quem fez o quê no painel.
 - outbox_messages.sent_by: e-mail de quem respondeu pelo painel.
-- Backfill: uma conversa ENCERRADA para cada número que já escreveu, para o
-  histórico aparecer no painel sem inundar a aba "Em andamento".
+- Backfill: uma conversa ENCERRADA e LIDA para cada número que já escreveu,
+  para o histórico aparecer no painel sem inundar "Em andamento" nem as não lidas.
 Só acrescenta tabelas/colunas: o código anterior continua funcionando (rollback).
 """
 from typing import Sequence, Union
@@ -80,13 +80,14 @@ def upgrade() -> None:
     # perfil na mensagem mais recente que trouxe nome.
     op.execute("""
         INSERT INTO conversations
-            (contact, display_name, status, last_inbound_at, opened_at, closed_at, updated_at)
+            (contact, display_name, status, last_inbound_at, read_up_to_at, opened_at, closed_at, updated_at)
         SELECT
             m.sender,
             (SELECT n.sender_name FROM inbound_messages n
               WHERE n.sender = m.sender AND n.sender_name IS NOT NULL
               ORDER BY n.sent_at DESC, n.id DESC LIMIT 1),
             'closed',
+            MAX(m.sent_at),
             MAX(m.sent_at),
             MIN(m.sent_at),
             MAX(m.sent_at),

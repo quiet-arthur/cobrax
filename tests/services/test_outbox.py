@@ -400,15 +400,24 @@ class TestSendNow:
         assert msg.next_attempt_at == NOW + BACKOFF_BASE
 
 
-class TestSendNowSessaoLimpa:
-    def test_recusa_sessao_com_alteracoes_nao_gravadas(self, db):
-        """Revisão do #14: um rollback dentro do send_now apagaria a resposta e a auditoria."""
-        msg = outbox_repo.enqueue_text(db, recipient=TO, text="Resposta", now=NOW)   # sem commit
-        client = FakeClient()
-        with pytest.raises(RuntimeError, match="commit"):
-            OutboxSender(client).send_now(db, msg.id, now=NOW)
-        assert msg in db.new or db.get(OutboxMessage, msg.id) is not None
-        assert client.calls == []
+class TestSendNowNaoDescartaPendentes:
+    """Revisão do #14: um rollback dentro do send_now apagaria a resposta e a auditoria."""
+
+    def test_claim_perdido_mantem_o_que_esta_pendente(self, db):
+        taken = enqueue(db)
+        outbox_repo.claim(db, taken.id, now=NOW)        # outro processo já pegou
+        db.commit()
+        reply = outbox_repo.enqueue_text(db, recipient=TO, text="Resposta", now=NOW)   # sem commit
+
+        assert OutboxSender(FakeClient()).send_now(db, taken.id, now=NOW) is False
+        db.commit()
+        assert db.get(OutboxMessage, reply.id) is not None
+
+    def test_envio_grava_tambem_o_que_esta_pendente(self, db):
+        reply = outbox_repo.enqueue_text(db, recipient=TO, text="Resposta", now=NOW)   # sem commit
+        assert OutboxSender(FakeClient(ok("wamid.R"))).send_now(db, reply.id, now=NOW) is True
+        db.rollback()                                     # nada a desfazer: já foi gravado
+        assert db.get(OutboxMessage, reply.id).status == OutboxStatus.SENT
 
 
 class TestConsultasPorContato:

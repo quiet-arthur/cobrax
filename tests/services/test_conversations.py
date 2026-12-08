@@ -291,7 +291,7 @@ class TestList:
         result = svc.list_conversations(db, status=ConversationStatus.OPEN, unread_only=True, now=NOW)
         assert [c.contact for c in result] == [CONTACT]
 
-    @pytest.mark.parametrize("q", ["fulano", "0001", "FULANO DE", "+55 (67) 90000-0001", "67 90000"])
+    @pytest.mark.parametrize("q", ["fulano", "0001", "FULANO DE", "+55 (67) 90000-0001", "0000-0001"])
     def test_busca_por_nome_ou_numero(self, db, q):
         inbound(db, sender=CONTACT, name="Fulano de Tal")
         inbound(db, sender=OTHER, name="Beltrano")

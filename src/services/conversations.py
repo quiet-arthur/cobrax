@@ -5,7 +5,8 @@ Regras de negócio do painel (a camada web só chama estas funções):
 
   - Janela de atendimento da Meta: texto livre só até SERVICE_WINDOW depois da
     última mensagem DO CONTATO. Fora dela a Meta recusa (erro 131047); aqui a
-    resposta é recusada antes, sem ir para o outbox.
+    resposta é recusada antes, sem ir para o outbox — inclusive nos últimos
+    REPLY_SAFETY_MARGIN, para dar tempo às retentativas.
   - Toda resposta vai pelo outbox (retentativa, status de entrega, trilha) com
     `sent_by` e uma linha em painel_audit — sem o texto, que já está no outbox.
   - As mensagens continuam em inbound_messages / outbox_messages, ligadas pelo
@@ -14,6 +15,7 @@ Regras de negócio do painel (a camada web só chama estas funções):
 Nenhuma função faz commit: quem chama controla a transação.
 """
 import datetime
+import re
 from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
@@ -21,11 +23,11 @@ from sqlalchemy.orm import Session
 from src.domain.models import (
     Conversation,
     ConversationStatus,
-    HearingNotice,
     InboundMessage,
     OutboxMessage,
 )
 from src.repositories import conversations as conversations_repo
+from src.repositories import hearing_notices as notices_repo
 from src.repositories import inbound as inbound_repo
 from src.repositories import outbox as outbox_repo
 from src.repositories import painel_audit
@@ -33,6 +35,10 @@ from src.repositories import painel_audit
 
 # ── Regras ────────────────────────────────────────────────────────────────────
 SERVICE_WINDOW: datetime.timedelta = datetime.timedelta(hours=24)   # janela da Meta
+# Folga para a resposta chegar à Meta antes de a janela fechar: o timer roda a
+# cada 30 s e as retentativas do outbox somam ~15 min (1+2+4+8).
+REPLY_SAFETY_MARGIN: datetime.timedelta = datetime.timedelta(minutes=15)
+LIST_LIMIT: int = 100                                               # conversas por aba
 MAX_TEXT_LEN: int = 4096                                            # limite da Cloud API para texto
 PREVIEW_LEN: int = 80
 
@@ -131,9 +137,15 @@ def reply(
         raise InvalidReply("Mensagem vazia.")
     if len(text) > MAX_TEXT_LEN:
         raise InvalidReply(f"Mensagem maior que {MAX_TEXT_LEN} caracteres.")
-    if not window_status(db, conv.contact, now=now).open:
+    window = window_status(db, conv.contact, now=now)
+    if not window.open:
         raise WindowClosed(
             "Janela de 24 h fechada: o contato não escreve há mais de 24 h. Só é possível enviar modelo aprovado."
+        )
+    if window.closes_at - now < REPLY_SAFETY_MARGIN:
+        raise WindowClosed(
+            "Janela de 24 h fechando: a mensagem poderia chegar à Meta depois do prazo. "
+            "Use um modelo aprovado ou aguarde o contato escrever."
         )
 
     msg = outbox_repo.enqueue_text(
@@ -186,21 +198,33 @@ def list_conversations(
     now: datetime.datetime,
     unread_only: bool = False,
     q: str | None = None,
+    limit: int = LIST_LIMIT,
 ) -> list[ConversationSummary]:
-    """Conversas de um status, da mais recente para a mais antiga."""
+    """
+    Conversas de um status, da mais recente para a mais antiga (até `limit`).
+
+    Busca por nome (sem diferenciar maiúsculas) ou por número em qualquer
+    formato ("+55 (67) 9…" compara só os dígitos). A última mensagem de cada
+    contato vem de duas consultas agrupadas, não de duas por conversa.
+    """
     convs = conversations_repo.list_by_status(db, status)
 
-    needle = (q or "").strip().lower()
-    if needle:
+    text_needle = (q or "").strip().lower()
+    digit_needle = re.sub(r"\D", "", text_needle)
+    if text_needle:
         convs = [c for c in convs
-                 if needle in (c.display_name or "").lower() or needle in c.contact]
+                 if text_needle in (c.display_name or "").lower()
+                 or (digit_needle and digit_needle in c.contact)]
+    if unread_only:
+        convs = [c for c in convs if _is_unread(c)]
+
+    contacts = [c.contact for c in convs]
+    last_in = inbound_repo.last_by_senders(db, contacts)
+    last_out = outbox_repo.last_by_recipients(db, contacts)
 
     summaries = []
     for conv in convs:
-        unread = _is_unread(conv)
-        if unread_only and not unread:
-            continue
-        last_at, preview = _last_message(db, conv.contact)
+        last_at, preview = _last_message(last_in.get(conv.contact), last_out.get(conv.contact))
         summaries.append(ConversationSummary(
             id=conv.id,
             contact=conv.contact,
@@ -208,13 +232,13 @@ def list_conversations(
             status=conv.status,
             last_message_at=last_at,
             last_message_preview=preview,
-            unread=unread,
+            unread=_is_unread(conv),
             window=_window(conv.last_inbound_at, now),
         ))
 
     epoch = datetime.datetime.min
     summaries.sort(key=lambda s: (s.last_message_at or epoch, s.id), reverse=True)
-    return summaries
+    return summaries[:limit]
 
 
 def get_conversation(db: Session, conversation_id: int) -> Conversation:
@@ -224,24 +248,15 @@ def get_conversation(db: Session, conversation_id: int) -> Conversation:
 def timeline(db: Session, *, conversation_id: int) -> list[TimelineItem]:
     """Mensagens recebidas e enviadas do contato, em ordem cronológica."""
     conv = _get(db, conversation_id)
-    items = [_inbound_item(m) for m in (
-        db.query(InboundMessage).filter(InboundMessage.sender == conv.contact).all()
-    )]
-    items += [_outbound_item(m) for m in (
-        db.query(OutboxMessage).filter(OutboxMessage.recipient == conv.contact).all()
-    )]
+    items = [_inbound_item(m) for m in inbound_repo.list_by_sender(db, conv.contact)]
+    items += [_outbound_item(m) for m in outbox_repo.list_by_recipient(db, conv.contact)]
     items.sort(key=lambda i: i.at)
     return items
 
 
 def contact_context(db: Session, contact: str) -> ContactContext | None:
     """De onde conhecemos o contato: o último aviso de audiência enviado a ele."""
-    notice = (
-        db.query(HearingNotice)
-        .filter(HearingNotice.recipient == contact)
-        .order_by(HearingNotice.created_at.desc(), HearingNotice.id.desc())
-        .first()
-    )
+    notice = notices_repo.latest_for_recipient(db, contact)
     if notice is None:
         return None
     return ContactContext(
@@ -277,19 +292,10 @@ def _is_unread(conv: Conversation) -> bool:
     return conv.read_up_to_at is None or conv.last_inbound_at > conv.read_up_to_at
 
 
-def _last_message(db: Session, contact: str) -> tuple[datetime.datetime | None, str]:
-    last_in = (
-        db.query(InboundMessage)
-        .filter(InboundMessage.sender == contact)
-        .order_by(InboundMessage.sent_at.desc(), InboundMessage.id.desc())
-        .first()
-    )
-    last_out = (
-        db.query(OutboxMessage)
-        .filter(OutboxMessage.recipient == contact)
-        .order_by(OutboxMessage.created_at.desc(), OutboxMessage.id.desc())
-        .first()
-    )
+def _last_message(
+    last_in: InboundMessage | None,
+    last_out: OutboxMessage | None,
+) -> tuple[datetime.datetime | None, str]:
     candidates = []
     if last_in is not None:
         candidates.append(_inbound_item(last_in))

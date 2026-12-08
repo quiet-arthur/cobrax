@@ -100,8 +100,7 @@ class OutboxSender:
             # 1) Reserva atômica, gravada ANTES de chamar a API. Se outro
             #    processo (ex: o painel) já pegou esta mensagem, pula.
             if not outbox_repo.claim(db, msg.id, now=now):
-                db.rollback()
-                continue
+                continue          # UPDATE sem efeito: nada a desfazer
             db.commit()
 
             # 2) Envio + 3) resultado
@@ -122,14 +121,17 @@ class OutboxSender:
         responder). Mesmas regras do lote: se falhar de forma transitória, fica
         agendada e o timer do outbox tenta de novo.
 
+        Nunca descarta o que estiver pendente na sessão de quem chama: um
+        claim perdido não altera nada (sem rollback), e um claim ganho faz
+        commit — gravando junto a resposta e a auditoria, se ainda pendentes.
+
         Returns:
             False se a mensagem não estava disponível (outro processo já a
             pegou, ou aguarda retry); True se esta chamada tentou enviar.
         """
         now = now or datetime.datetime.now()
         if not outbox_repo.claim(db, msg_id, now=now):
-            db.rollback()
-            return False
+            return False          # UPDATE sem efeito: nada a desfazer
         db.commit()
         msg = db.get(OutboxMessage, msg_id)
         self._send_claimed(db, msg, now, SendSummary())
