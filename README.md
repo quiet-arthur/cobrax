@@ -78,12 +78,12 @@ Caixa de entrada do WhatsApp de avisos para o escritório: conversas **Em andame
    - `GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET`: do cliente OAuth "Aplicativo da Web", com consentimento **Interno** e redirect `https://painel.laeltonrenato.com.br/auth/callback`;
    - `PAINEL_BASE_URL=https://painel.laeltonrenato.com.br`;
    - `PAINEL_SESSION_SECRET`, gerado **no servidor** com `python3 -c "import secrets;print(secrets.token_urlsafe(48))"`. Trocar esse valor derruba todas as sessões.
-3. Cadastre as usuárias:
-   `cd /opt/cobrax && sudo -u cobrax .venv/bin/python -m src.painel.usuarios add nome@laeltonrenato.com.br "Nome"`
+3. Cadastre as usuárias. O `cd` precisa ficar **dentro** do `sudo`, porque `/opt/cobrax` só abre para o usuário `cobrax`:
+   `sudo -u cobrax bash -c 'cd /opt/cobrax && .venv/bin/python -m src.painel.usuarios add nome@laeltonrenato.com.br "Nome"'`
 4. Ligue o serviço: `sudo systemctl enable --now cobrax-painel`. Daí em diante, todo deploy reinicia o painel e confere a saúde dele.
 
 ### Operar
-- Listar ou desativar usuárias: `... -m src.painel.usuarios list` / `disable <email>`. Desativar corta o acesso na próxima requisição.
+- Listar ou desativar usuárias: `sudo -u cobrax bash -c 'cd /opt/cobrax && .venv/bin/python -m src.painel.usuarios list'` (ou `disable <email>`). Desativar corta o acesso na próxima requisição.
 - Logs: `journalctl -u cobrax-painel`. Os logs não registram texto de mensagem, telefone nem buscas.
 - Desligar: `sudo systemctl disable --now cobrax-painel`. O webhook e os avisos seguem funcionando.
 - Local (com as variáveis no `.env` e o redirect `http://localhost:8001/auth/callback` no cliente OAuth): `uv run uvicorn src.painel.app:app --port 8001`.
