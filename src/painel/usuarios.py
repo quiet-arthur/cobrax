@@ -1,10 +1,11 @@
 """
 Quem pode entrar no painel (além de ter conta Google do escritório).
 
-No servidor, como o usuário cobrax:
-    cd /opt/cobrax && sudo -u cobrax .venv/bin/python -m src.painel.usuarios add nome@laeltonrenato.com.br "Nome"
-    sudo -u cobrax .venv/bin/python -m src.painel.usuarios list
-    sudo -u cobrax .venv/bin/python -m src.painel.usuarios disable nome@laeltonrenato.com.br
+No servidor, tudo como o usuário cobrax (o `cd` fica DENTRO do sudo: /opt/cobrax
+só abre para o cobrax, e o banco é aberto pelo caminho relativo data/cobrax.db):
+    sudo -u cobrax bash -c 'cd /opt/cobrax && .venv/bin/python -m src.painel.usuarios add nome@laeltonrenato.com.br "Nome"'
+    sudo -u cobrax bash -c 'cd /opt/cobrax && .venv/bin/python -m src.painel.usuarios list'
+    sudo -u cobrax bash -c 'cd /opt/cobrax && .venv/bin/python -m src.painel.usuarios disable nome@laeltonrenato.com.br'
 
 Desativar corta o acesso na próxima requisição (a sessão é reconferida sempre).
 """
