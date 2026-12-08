@@ -319,3 +319,113 @@ class TestIdleLogging:
             summary = OutboxSender(FakeClient(err(401, 190))).process_due(db, now=NOW)
         assert summary.halted and not summary.idle
         assert "INTERROMPIDO" in caplog.text
+
+
+# ── Claim atômico e envio imediato (painel) ───────────────────────────────────
+# O painel envia a resposta na hora, enquanto o timer de 30 s também roda. Sem
+# claim atômico, os dois processos poderiam pegar a mesma mensagem e enviá-la
+# duas vezes.
+
+class TestAtomicClaim:
+    def test_primeiro_claim_vence_e_o_segundo_perde(self, db):
+        msg = enqueue(db)
+        assert outbox_repo.claim(db, msg.id, now=NOW) is True
+        assert outbox_repo.claim(db, msg.id, now=NOW) is False
+        db.refresh(msg)
+        assert msg.status == OutboxStatus.SENDING
+        assert msg.attempts == 1
+        assert msg.sending_at == NOW
+
+    def test_claim_respeita_espera_de_retry(self, db):
+        msg = enqueue(db)
+        msg.next_attempt_at = NOW + datetime.timedelta(minutes=5)
+        db.commit()
+        assert outbox_repo.claim(db, msg.id, now=NOW) is False
+
+    def test_lote_pula_mensagem_ja_pega_por_outro_processo(self, db):
+        taken = enqueue(db)
+        free = enqueue(db)
+        client = FakeClient(ok("wamid.FREE"))
+        real_claim = outbox_repo.claim
+
+        def other_process_wins(db_, msg_id, *, now):
+            if msg_id == taken.id:
+                real_claim(db_, msg_id, now=now)      # outro processo pegou antes
+                return False
+            return real_claim(db_, msg_id, now=now)
+
+        import src.services.outbox_sender as sender_mod
+        original = sender_mod.outbox_repo.claim
+        sender_mod.outbox_repo.claim = other_process_wins
+        try:
+            summary = OutboxSender(client).process_due(db, now=NOW)
+        finally:
+            sender_mod.outbox_repo.claim = original
+
+        assert summary.sent == 1
+        assert len(client.calls) == 1
+        db.refresh(free)
+        assert free.wamid == "wamid.FREE"
+
+
+class TestSendNow:
+    def test_envia_uma_mensagem_especifica(self, db):
+        msg = outbox_repo.enqueue_text(db, recipient=TO, text="Resposta", sent_by="a@exemplo.com.br", now=NOW)
+        other = enqueue(db)
+        db.commit()
+        client = FakeClient(ok("wamid.NOW"))
+
+        assert OutboxSender(client).send_now(db, msg.id, now=NOW) is True
+
+        db.refresh(msg)
+        db.refresh(other)
+        assert msg.status == OutboxStatus.SENT and msg.wamid == "wamid.NOW"
+        assert msg.sent_by == "a@exemplo.com.br"
+        assert other.status == OutboxStatus.PENDING          # só a mensagem pedida
+        assert client.calls == [("text", TO, "Resposta")]
+
+    def test_mensagem_ja_pega_nao_e_reenviada(self, db):
+        msg = enqueue(db)
+        outbox_repo.claim(db, msg.id, now=NOW)
+        db.commit()
+        client = FakeClient()
+        assert OutboxSender(client).send_now(db, msg.id, now=NOW) is False
+        assert client.calls == []
+
+    def test_erro_transitorio_fica_para_o_timer(self, db):
+        msg = enqueue(db)
+        OutboxSender(FakeClient(err(503))).send_now(db, msg.id, now=NOW)
+        db.refresh(msg)
+        assert msg.status == OutboxStatus.PENDING
+        assert msg.next_attempt_at == NOW + BACKOFF_BASE
+
+
+class TestSendNowNaoDescartaPendentes:
+    """Revisão do #14: um rollback dentro do send_now apagaria a resposta e a auditoria."""
+
+    def test_claim_perdido_mantem_o_que_esta_pendente(self, db):
+        taken = enqueue(db)
+        outbox_repo.claim(db, taken.id, now=NOW)        # outro processo já pegou
+        db.commit()
+        reply = outbox_repo.enqueue_text(db, recipient=TO, text="Resposta", now=NOW)   # sem commit
+
+        assert OutboxSender(FakeClient()).send_now(db, taken.id, now=NOW) is False
+        db.commit()
+        assert db.get(OutboxMessage, reply.id) is not None
+
+    def test_envio_grava_tambem_o_que_esta_pendente(self, db):
+        reply = outbox_repo.enqueue_text(db, recipient=TO, text="Resposta", now=NOW)   # sem commit
+        assert OutboxSender(FakeClient(ok("wamid.R"))).send_now(db, reply.id, now=NOW) is True
+        db.rollback()                                     # nada a desfazer: já foi gravado
+        assert db.get(OutboxMessage, reply.id).status == OutboxStatus.SENT
+
+
+class TestConsultasPorContato:
+    def test_lista_e_ultima_por_destinatario(self, db):
+        a = enqueue(db, now=NOW)
+        b = enqueue(db, now=NOW + datetime.timedelta(minutes=1))
+        enqueue(db, recipient="5567900000009")
+        assert [m.id for m in outbox_repo.list_by_recipient(db, TO)] == [a.id, b.id]
+        assert outbox_repo.last_by_recipients(db, [TO, "5567900000009", "5500000000000"]).keys() == {
+            TO, "5567900000009"}
+        assert outbox_repo.last_by_recipients(db, [TO])[TO].id == b.id

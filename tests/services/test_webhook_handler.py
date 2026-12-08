@@ -143,3 +143,150 @@ def test_clique_sem_contexto_conhecido_so_grava(db):
     handler.handle(db, WebhookBatch(messages=[_button(context="wamid.DESCONHECIDO")]), now=NOW)
     assert calls == []
     assert db.query(InboundMessage).one().outbox_message_id is None
+
+
+# ── Conversas do painel ───────────────────────────────────────────────────────
+
+def _text(wamid: str = "wamid.TXT", text: str = "Preciso de ajuda", at: datetime.datetime = NOW) -> MessageEvent:
+    return MessageEvent(wamid=wamid, sender=TO, kind="text", timestamp=at, text=text,
+                        sender_name="Fulano de Tal")
+
+
+def test_mensagem_recebida_abre_conversa(db):
+    from src.domain.models import Conversation, ConversationStatus
+
+    WebhookHandler().handle(db, WebhookBatch(messages=[_text()]), now=NOW)
+
+    conv = db.query(Conversation).one()
+    assert conv.contact == TO
+    assert conv.status == ConversationStatus.OPEN
+    assert conv.last_inbound_at == NOW
+    assert conv.display_name == "Fulano de Tal"
+
+
+def test_reentrega_nao_duplica_conversa(db):
+    from src.domain.models import Conversation
+
+    handler = WebhookHandler()
+    handler.handle(db, WebhookBatch(messages=[_text()]), now=NOW)
+    handler.handle(db, WebhookBatch(messages=[_text()]), now=NOW)
+    assert db.query(Conversation).count() == 1
+
+
+def test_log_nao_grava_texto_nem_numero_completo(db, caplog):
+    import logging
+
+    with caplog.at_level(logging.INFO):
+        WebhookHandler().handle(db, WebhookBatch(messages=[_text(text="Meu CPF é 000")]), now=NOW)
+    assert "Meu CPF" not in caplog.text
+    assert TO not in caplog.text
+
+
+# ── Quando a conversa precisa de um humano (revisão do PR #14) ───────────────
+# "Ver detalhes" respondido automaticamente não reabre a conversa nem a marca
+# como não lida; qualquer mensagem depois disso (ex: o síndico comenta a lista)
+# abre a conversa em andamento. "Falar com o escritório" sempre abre.
+
+def _conv(db):
+    from src.domain.models import Conversation
+    return db.query(Conversation).one()
+
+
+def _unread(conv) -> bool:
+    return conv.last_inbound_at is not None and (
+        conv.read_up_to_at is None or conv.last_inbound_at > conv.read_up_to_at)
+
+
+def test_ver_detalhes_respondido_nao_abre_conversa(db):
+    from src.domain.models import ConversationStatus
+
+    _sent_message(db)
+    WebhookHandler({"hearing_summary": lambda *a: True}).handle(
+        db, WebhookBatch(messages=[_button()]), now=NOW)
+    conv = _conv(db)
+    assert conv.status == ConversationStatus.CLOSED
+    assert not _unread(conv)
+    assert conv.last_inbound_at == NOW          # a janela de 24 h abriu mesmo assim
+
+
+def test_resposta_depois_do_ver_detalhes_abre_conversa(db):
+    from src.domain.models import ConversationStatus
+
+    _sent_message(db)
+    handler = WebhookHandler({"hearing_summary": lambda *a: True})
+    handler.handle(db, WebhookBatch(messages=[_button()]), now=NOW)
+    later = NOW + datetime.timedelta(minutes=3)
+    handler.handle(db, WebhookBatch(messages=[_text(wamid="wamid.DEPOIS", text="E a do dia 15?", at=later)]),
+                   now=later)
+    conv = _conv(db)
+    assert conv.status == ConversationStatus.OPEN
+    assert _unread(conv)
+
+
+def test_ver_detalhes_nao_esconde_mensagem_anterior_nao_lida(db):
+    _sent_message(db)
+    handler = WebhookHandler({"hearing_summary": lambda *a: True})
+    handler.handle(db, WebhookBatch(messages=[_text(wamid="wamid.ANTES", at=NOW)]), now=NOW)
+    later = NOW + datetime.timedelta(minutes=1)
+    handler.handle(db, WebhookBatch(messages=[_button(wamid="wamid.BTN")]), now=later)
+    assert _unread(_conv(db))
+
+
+def test_ver_detalhes_nao_reabre_conversa_encerrada(db):
+    from src.domain.models import ConversationStatus
+
+    _sent_message(db)
+    handler = WebhookHandler({"hearing_summary": lambda *a: True})
+    handler.handle(db, WebhookBatch(messages=[_text(wamid="wamid.ANTES")]), now=NOW)
+    conv = _conv(db)
+    conv.status, conv.read_up_to_at = ConversationStatus.CLOSED, NOW
+    later = NOW + datetime.timedelta(hours=1)
+    handler.handle(db, WebhookBatch(messages=[_button(wamid="wamid.BTN")]), now=later)
+    assert conv.status == ConversationStatus.CLOSED
+    assert not _unread(conv)
+
+
+@pytest.mark.parametrize("handler_result", [False, None])
+def test_botao_que_pede_humano_abre_conversa(db, handler_result):
+    from src.domain.models import ConversationStatus
+
+    _sent_message(db)
+    WebhookHandler({"hearing_summary": lambda *a: handler_result}).handle(
+        db, WebhookBatch(messages=[_button()]), now=NOW)
+    conv = _conv(db)
+    assert conv.status == ConversationStatus.OPEN
+    assert _unread(conv)
+
+
+def test_botao_sem_handler_abre_conversa(db):
+    from src.domain.models import ConversationStatus
+
+    _sent_message(db, ref_type="sem_handler")
+    WebhookHandler().handle(db, WebhookBatch(messages=[_button()]), now=NOW)
+    assert _conv(db).status == ConversationStatus.OPEN
+
+
+def test_handler_com_erro_abre_conversa(db):
+    from src.domain.models import ConversationStatus
+
+    _sent_message(db)
+
+    def broken(*a):
+        raise RuntimeError("bug")
+
+    WebhookHandler({"hearing_summary": broken}).handle(db, WebhookBatch(messages=[_button()]), now=NOW)
+    assert _conv(db).status == ConversationStatus.OPEN
+
+
+def test_reacao_nao_reabre_conversa(db):
+    from src.domain.models import ConversationStatus
+
+    handler = WebhookHandler()
+    handler.handle(db, WebhookBatch(messages=[_text(wamid="wamid.ANTES")]), now=NOW)
+    conv = _conv(db)
+    conv.status, conv.read_up_to_at = ConversationStatus.CLOSED, NOW
+    later = NOW + datetime.timedelta(minutes=5)
+    reaction = MessageEvent(wamid="wamid.REACT", sender=TO, kind="reaction", timestamp=later, text=None)
+    handler.handle(db, WebhookBatch(messages=[reaction]), now=later)
+    assert conv.status == ConversationStatus.CLOSED
+    assert not _unread(conv)

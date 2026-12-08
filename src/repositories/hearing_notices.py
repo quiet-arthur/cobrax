@@ -35,3 +35,13 @@ def add(db: Session, notice: HearingNotice) -> HearingNotice:
     db.add(notice)
     db.flush()
     return notice
+
+
+def latest_for_recipient(db: Session, recipient: str) -> HearingNotice | None:
+    """Último aviso enviado a este número (contexto do contato no painel)."""
+    return (
+        db.query(HearingNotice)
+        .filter(HearingNotice.recipient == recipient)
+        .order_by(HearingNotice.created_at.desc(), HearingNotice.id.desc())
+        .first()
+    )

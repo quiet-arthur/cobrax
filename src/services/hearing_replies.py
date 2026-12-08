@@ -9,10 +9,8 @@ texto livre — ela é enfileirada no outbox (nada é enviado direto daqui).
   "Ver detalhes"            → lista das audiências, a partir da foto gravada
                               em hearing_notices no momento do aviso (bate com
                               o resumo que o síndico recebeu).
-  "Falar com o escritório"  → confirmação de que a equipe vai retornar.
-                              (Por enquanto o pedido fica só registrado na
-                              inbound_messages; a caixa de atendimento do
-                              escritório ainda não existe.)
+  "Falar com o escritório"  → confirmação de que a equipe vai retornar; a
+                              conversa abre em andamento no painel.
 """
 import logging
 import re
@@ -45,20 +43,26 @@ _NAME_SEGMENT_START = re.compile(r"(^|[-'])(\w)")
 MAX_TEXT_CHARS: int = 3900
 
 
-def handle_hearing_button(db: Session, inbound: InboundMessage, original: OutboxMessage) -> None:
+def handle_hearing_button(db: Session, inbound: InboundMessage, original: OutboxMessage) -> bool:
+    """
+    Responde ao clique. Devolve True só quando o clique foi RESOLVIDO sem
+    humano ("Ver detalhes" respondido): aí a conversa não reabre no painel.
+    "Falar com o escritório" e qualquer imprevisto pedem atendimento (False).
+    """
     button = normalize_name(inbound.button_payload or inbound.text)
     if button == BUTTON_TALK:
         _reply(db, inbound, [TALK_REPLY], kind="talk")
-        return
+        return False
     if button != BUTTON_DETAILS:
         logger.warning(f"[Audiências] Botão desconhecido '{inbound.text}' (outbox {original.id}); sem resposta.")
-        return
+        return False
 
     notice = notices_repo.get(db, int(original.ref_id)) if (original.ref_id or "").isdigit() else None
     if notice is None:
         logger.error(f"[Audiências] Aviso {original.ref_id} do outbox {original.id} não encontrado.")
-        return
+        return False
     _reply(db, inbound, format_details(notice.hearing_date, notice.hearings), kind="details")
+    return True
 
 
 # Mapa ref_type → handler, usado pelo webhook (src/api/app.py). Os dois avisos

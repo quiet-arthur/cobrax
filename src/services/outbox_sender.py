@@ -97,56 +97,15 @@ class OutboxSender:
         db.commit()
 
         for msg in outbox_repo.claim_due(db, now=now, limit=limit):
-            # 1) Reserva: gravada ANTES de chamar a API
-            msg.status = OutboxStatus.SENDING
-            msg.sending_at = now
-            msg.attempts += 1
+            # 1) Reserva atômica, gravada ANTES de chamar a API. Se outro
+            #    processo (ex: o painel) já pegou esta mensagem, pula.
+            if not outbox_repo.claim(db, msg.id, now=now):
+                continue          # UPDATE sem efeito: nada a desfazer
             db.commit()
 
-            # 2) Envio
-            result = self._dispatch(msg)
-
-            # 3) Resultado
-            if result.success:
-                msg.status = OutboxStatus.SENT
-                msg.wamid = result.message_id
-                msg.sent_at = now
-                msg.last_error = None
-                msg.last_error_code = None
-                summary.sent += 1
-            elif _is_auth_error(result):
-                # Não é culpa desta mensagem: devolve à fila sem consumir tentativa
-                msg.status = OutboxStatus.PENDING
-                msg.attempts -= 1
-                msg.last_error = result.error
-                msg.last_error_code = result.error_code
-                db.commit()
-                summary.halted = True
-                summary.halt_reason = result.error
-                logger.error(
-                    f"[Outbox] Falha de autenticação na Cloud API — lote interrompido. "
-                    f"Verifique WHATSAPP_ACCESS_TOKEN. Detalhe: {result.error}"
-                )
+            # 2) Envio + 3) resultado
+            if self._send_claimed(db, msg, now, summary):
                 break
-            elif _is_transient(result) and msg.attempts < MAX_ATTEMPTS:
-                msg.status = OutboxStatus.PENDING
-                msg.next_attempt_at = now + BACKOFF_BASE * (2 ** (msg.attempts - 1))
-                msg.last_error = result.error
-                msg.last_error_code = result.error_code
-                summary.retried += 1
-                logger.warning(
-                    f"[Outbox] Mensagem {msg.id}: erro transitório "
-                    f"(tentativa {msg.attempts}/{MAX_ATTEMPTS}), nova tentativa às "
-                    f"{msg.next_attempt_at:%H:%M}. {result.error}"
-                )
-            else:
-                msg.status = OutboxStatus.FAILED
-                msg.failed_at = now
-                msg.last_error = result.error
-                msg.last_error_code = result.error_code
-                summary.failed += 1
-                logger.error(f"[Outbox] Mensagem {msg.id} falhou: {result.error}")
-            db.commit()
 
         if not summary.idle:
             logger.info(
@@ -155,6 +114,86 @@ class OutboxSender:
                 + (" — INTERROMPIDO" if summary.halted else "")
             )
         return summary
+
+    def send_now(self, db: Session, msg_id: int, *, now: datetime.datetime | None = None) -> bool:
+        """
+        Envia UMA mensagem específica já (usado pelo painel após o atendente
+        responder). Mesmas regras do lote: se falhar de forma transitória, fica
+        agendada e o timer do outbox tenta de novo.
+
+        Nunca descarta o que estiver pendente na sessão de quem chama: um
+        claim perdido não altera nada (sem rollback), e um claim ganho faz
+        commit — gravando junto a resposta e a auditoria, se ainda pendentes.
+
+        Returns:
+            False se a mensagem não estava disponível (outro processo já a
+            pegou, ou aguarda retry); True se esta chamada tentou enviar.
+        """
+        now = now or datetime.datetime.now()
+        if not outbox_repo.claim(db, msg_id, now=now):
+            return False          # UPDATE sem efeito: nada a desfazer
+        db.commit()
+        msg = db.get(OutboxMessage, msg_id)
+        self._send_claimed(db, msg, now, SendSummary())
+        return True
+
+    def _send_claimed(
+        self,
+        db: Session,
+        msg: OutboxMessage,
+        now: datetime.datetime,
+        summary: SendSummary,
+    ) -> bool:
+        """
+        Chama a API para uma mensagem já reservada ('sending') e grava o
+        resultado (com commit).
+
+        Returns:
+            True se o lote deve parar (erro de autenticação).
+        """
+        result = self._dispatch(msg)
+
+        if result.success:
+            msg.status = OutboxStatus.SENT
+            msg.wamid = result.message_id
+            msg.sent_at = now
+            msg.last_error = None
+            msg.last_error_code = None
+            summary.sent += 1
+        elif _is_auth_error(result):
+            # Não é culpa desta mensagem: devolve à fila sem consumir tentativa
+            msg.status = OutboxStatus.PENDING
+            msg.attempts -= 1
+            msg.last_error = result.error
+            msg.last_error_code = result.error_code
+            db.commit()
+            summary.halted = True
+            summary.halt_reason = result.error
+            logger.error(
+                f"[Outbox] Falha de autenticação na Cloud API — lote interrompido. "
+                f"Verifique WHATSAPP_ACCESS_TOKEN. Detalhe: {result.error}"
+            )
+            return True
+        elif _is_transient(result) and msg.attempts < MAX_ATTEMPTS:
+            msg.status = OutboxStatus.PENDING
+            msg.next_attempt_at = now + BACKOFF_BASE * (2 ** (msg.attempts - 1))
+            msg.last_error = result.error
+            msg.last_error_code = result.error_code
+            summary.retried += 1
+            logger.warning(
+                f"[Outbox] Mensagem {msg.id}: erro transitório "
+                f"(tentativa {msg.attempts}/{MAX_ATTEMPTS}), nova tentativa às "
+                f"{msg.next_attempt_at:%H:%M}. {result.error}"
+            )
+        else:
+            msg.status = OutboxStatus.FAILED
+            msg.failed_at = now
+            msg.last_error = result.error
+            msg.last_error_code = result.error_code
+            summary.failed += 1
+            logger.error(f"[Outbox] Mensagem {msg.id} falhou: {result.error}")
+        db.commit()
+        return False
 
     def _dispatch(self, msg: OutboxMessage) -> CloudSendResult:
         if msg.kind == "template":

@@ -6,7 +6,7 @@ transação.
 """
 import datetime
 
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from src.domain.models import InboundMessage
@@ -36,3 +36,37 @@ def last_inbound_at(db: Session, sender: str) -> datetime.datetime | None:
         .filter(InboundMessage.sender == sender)
         .scalar()
     )
+
+
+def list_by_sender(db: Session, sender: str) -> list[InboundMessage]:
+    """Mensagens do contato, da mais antiga para a mais nova."""
+    return (
+        db.query(InboundMessage)
+        .filter(InboundMessage.sender == sender)
+        .order_by(InboundMessage.sent_at, InboundMessage.id)
+        .all()
+    )
+
+
+def last_by_senders(db: Session, senders: list[str]) -> dict[str, InboundMessage]:
+    """Última mensagem de cada contato, numa consulta só (lista do painel)."""
+    if not senders:
+        return {}
+    ranked = (
+        select(
+            InboundMessage.id,
+            func.row_number().over(
+                partition_by=InboundMessage.sender,
+                order_by=(InboundMessage.sent_at.desc(), InboundMessage.id.desc()),
+            ).label("rn"),
+        )
+        .where(InboundMessage.sender.in_(senders))
+        .subquery()
+    )
+    rows = (
+        db.query(InboundMessage)
+        .join(ranked, ranked.c.id == InboundMessage.id)
+        .filter(ranked.c.rn == 1)
+        .all()
+    )
+    return {m.sender: m for m in rows}
