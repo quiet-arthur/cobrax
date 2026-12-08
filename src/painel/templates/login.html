@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Entrar{% endblock %}
+{% block body %}
+<main class="login">
+  <h1>Atendimento</h1>
+  <p class="muted">L.R Advocacia · WhatsApp de avisos</p>
+  {% if message %}<p class="flash">{{ message }}</p>{% endif %}
+  <a class="btn primary" href="/auth/google">Entrar com Google</a>
+  <p class="muted small">Use a conta do escritório cadastrada no painel.</p>
+</main>
+{% endblock %}

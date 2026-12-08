@@ -1,0 +1,35 @@
+# Painel de atendimento (login Google, conversas do WhatsApp).
+# Escuta só em 127.0.0.1: o acesso externo passa pelo Caddy (HTTPS, painel.*).
+# Instalado em todo deploy, mas LIGADO só de propósito, depois de configurar o
+# .env (GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, PAINEL_SESSION_SECRET,
+# PAINEL_BASE_URL):  sudo systemctl enable --now cobrax-painel
+# Sem essas variáveis o processo se recusa a subir (falha fechada).
+[Unit]
+Description=Cobrax - painel de atendimento
+After=network-online.target
+Wants=network-online.target
+# Configuração errada: tenta 5 vezes e desiste, em vez de reiniciar para sempre
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+User=cobrax
+Group=cobrax
+WorkingDirectory=/opt/cobrax
+# --no-access-log: a URL leva busca por nome/telefone e o código do login Google
+ExecStart=/opt/cobrax/.venv/bin/uvicorn src.painel.app:app --host 127.0.0.1 --port 8001 --proxy-headers --forwarded-allow-ips 127.0.0.1 --no-server-header --no-access-log
+Restart=on-failure
+RestartSec=5
+
+# Endurecimento: o processo só escreve em data/ (banco SQLite)
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/cobrax/data
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+MemoryMax=250M
+
+[Install]
+WantedBy=multi-user.target

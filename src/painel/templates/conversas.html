@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}{{ tabs[aba] }}{% endblock %}
+{% block body_attrs %}data-aba="{{ aba }}" data-q="{{ q }}" data-nao-lidas="{{ '1' if nao_lidas else '' }}" data-conversa="{{ selected_id or '' }}"{% endblock %}
+{% block body %}
+<header class="topbar">
+  <strong>Atendimento</strong>
+  <nav class="tabs">
+    {% for key, label in tabs.items() %}
+      <a href="/conversas?aba={{ key }}" class="{{ 'active' if key == aba else '' }}">{{ label }}</a>
+    {% endfor %}
+  </nav>
+  <span class="spacer"></span>
+  <span class="muted small">{{ user.name or user.email }}</span>
+  <form method="post" action="/logout" class="inline">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button class="btn link" type="submit">Sair</button>
+  </form>
+</header>
+
+{% if flash %}<p class="flash">{{ flash }}</p>{% endif %}
+
+<div class="desk">
+  <aside class="sidebar">
+    <form method="get" action="/conversas" class="search">
+      <input type="hidden" name="aba" value="{{ aba }}">
+      <input type="search" name="q" value="{{ q }}" placeholder="Buscar nome ou número" aria-label="Buscar">
+      <label class="small"><input type="checkbox" name="nao_lidas" value="true" {{ 'checked' if nao_lidas }}> Só não lidas</label>
+      <button class="btn" type="submit">Filtrar</button>
+    </form>
+    <div id="lista">{% include "_lista.html" %}</div>
+  </aside>
+
+  <section class="chat">
+  {% if conv %}
+    <header class="chat-head">
+      <div>
+        <strong>{{ conv.display_name or (conv.contact | phone) }}</strong>
+        <span class="muted small">{{ conv.contact | phone }}</span>
+        {% if contact %}
+          <div class="small">{{ contact.condo_name }}{% if contact.role %} · {{ contact.role }}{% endif %}{% if contact.person_name %} · {{ contact.person_name }}{% endif %}</div>
+        {% endif %}
+      </div>
+      <span class="spacer"></span>
+      {% for key, label in tabs.items() if key != conv.status %}
+        <form method="post" action="/conversas/{{ conv.id }}/status" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <input type="hidden" name="status" value="{{ key }}">
+          <button class="btn" type="submit">{{ {'open': 'Reabrir', 'on_hold': 'Em espera', 'closed': 'Encerrar'}[key] }}</button>
+        </form>
+      {% endfor %}
+    </header>
+
+    <div id="timeline" class="timeline">{% include "_timeline.html" %}</div>
+
+    {% if window.open %}
+      <p class="window open small">Janela aberta · fecha em {{ window.closes_at | remaining }}</p>
+      <form method="post" action="/conversas/{{ conv.id }}/responder" class="composer" id="composer">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <textarea name="texto" rows="3" maxlength="4096" placeholder="Escreva a resposta (Enter envia, Shift+Enter quebra linha)" required></textarea>
+        <button class="btn primary" type="submit">Enviar</button>
+      </form>
+    {% else %}
+      <p class="window closed small">Janela fechada: o contato não escreve há mais de 24 h. Só é possível enviar modelo aprovado (em breve no painel).</p>
+    {% endif %}
+  {% else %}
+    <div class="empty muted">Escolha uma conversa à esquerda.</div>
+  {% endif %}
+  </section>
+</div>
+<script src="/static/painel.js"></script>
+{% endblock %}

@@ -25,3 +25,20 @@ api.laeltonrenato.com.br {
 		}
 	}
 }
+
+# Painel de atendimento. Login, sessão, CSRF e cabeçalhos CSP/X-Frame-Options
+# ficam no app (src/painel/app.py); aqui só HSTS e o limite de corpo.
+# Sem bloco `log` de propósito: a URL leva termos de busca (nomes, telefones)
+# e o código do login Google.
+painel.laeltonrenato.com.br {
+	request_body {
+		max_size 64KB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:8001
+}

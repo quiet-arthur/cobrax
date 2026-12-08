@@ -64,6 +64,30 @@ Para mudar o schema:
 
 Regra: migrações só **acrescentam** (tabela nova, coluna anulável ou com default). O rollback do deploy volta o código, não o banco, e o código antigo precisa funcionar com colunas a mais. Para desfazer dados, restaure um backup (`src/backup_db.py`).
 
+## 💬 Painel de atendimento
+
+Caixa de entrada do WhatsApp de avisos para o escritório: conversas **Em andamento / Em espera / Encerradas**, busca, não lidas, resposta em texto e status de entrega (✓ enviada, ✓✓ entregue, ✓✓ lida).
+
+- Endereço: `https://painel.laeltonrenato.com.br`. O login é com a conta Google do escritório e só vale para quem está cadastrada no painel.
+- **Janela de 24 h (regra da Meta):** texto livre só até 24 h depois da última mensagem *do contato*, e o painel ainda recusa nos últimos 15 min. Fora da janela, só modelo aprovado (em breve no painel).
+- Toda resposta passa pelo outbox com o e-mail de quem enviou (`sent_by`), e as ações ficam em `painel_audit`.
+
+### Ligar pela primeira vez (no servidor)
+1. DNS: `A painel → IP do servidor` (antes do deploy, para o Caddy emitir o certificado).
+2. No `.env` (`sudo -u cobrax nano /opt/cobrax/.env`), acrescente:
+   - `GOOGLE_CLIENT_ID` e `GOOGLE_CLIENT_SECRET`: do cliente OAuth "Aplicativo da Web", com consentimento **Interno** e redirect `https://painel.laeltonrenato.com.br/auth/callback`;
+   - `PAINEL_BASE_URL=https://painel.laeltonrenato.com.br`;
+   - `PAINEL_SESSION_SECRET`, gerado **no servidor** com `python3 -c "import secrets;print(secrets.token_urlsafe(48))"`. Trocar esse valor derruba todas as sessões.
+3. Cadastre as usuárias:
+   `cd /opt/cobrax && sudo -u cobrax .venv/bin/python -m src.painel.usuarios add nome@laeltonrenato.com.br "Nome"`
+4. Ligue o serviço: `sudo systemctl enable --now cobrax-painel`. Daí em diante, todo deploy reinicia o painel e confere a saúde dele.
+
+### Operar
+- Listar ou desativar usuárias: `... -m src.painel.usuarios list` / `disable <email>`. Desativar corta o acesso na próxima requisição.
+- Logs: `journalctl -u cobrax-painel`. Os logs não registram texto de mensagem, telefone nem buscas.
+- Desligar: `sudo systemctl disable --now cobrax-painel`. O webhook e os avisos seguem funcionando.
+- Local (com as variáveis no `.env` e o redirect `http://localhost:8001/auth/callback` no cliente OAuth): `uv run uvicorn src.painel.app:app --port 8001`.
+
 ## 📅 Avisos de audiência: modo teste → envio real
 
 O destino dos avisos é definido **só no `.env` do servidor** (nunca no repositório), e o padrão é não enviar nada:

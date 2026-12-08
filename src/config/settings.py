@@ -94,6 +94,21 @@ CLOUD_API_CONFIG = {
 }
 
 # ===========================
+# ====== PAINEL DE ATENDIMENTO ======
+# Cliente OAuth do Google Cloud (tipo "Aplicativo da Web", consentimento Interno),
+# redirect: <PAINEL_BASE_URL>/auth/callback. PAINEL_SESSION_SECRET assina o cookie
+# de sessão (gerar com secrets.token_urlsafe(48); trocar derruba todas as sessões).
+from src.painel.config import PainelConfig  # noqa: E402
+
+PAINEL_CONFIG = PainelConfig(
+    google_client_id=os.getenv("GOOGLE_CLIENT_ID", ""),
+    google_client_secret=os.getenv("GOOGLE_CLIENT_SECRET", ""),
+    session_secret=os.getenv("PAINEL_SESSION_SECRET", ""),
+    base_url=os.getenv("PAINEL_BASE_URL", ""),
+    allowed_domain=os.getenv("PAINEL_ALLOWED_DOMAIN", "laeltonrenato.com.br"),
+)
+
+# ===========================
 # ====== EASYJUR (agenda de audiências) ======
 # Token: app.easyjur.com → Minha Assinatura → Integração → Chaves de API.
 # Basta acesso de LEITURA aos módulos Agenda, Processos e Pessoas.

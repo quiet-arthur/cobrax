@@ -213,3 +213,23 @@ def test_css_e_js_servidos_localmente(client):
     js = client.get("/static/painel.js")
     assert js.status_code == 200
     assert "eval(" not in js.text and "new Function" not in js.text
+
+
+# ── Achados do teste manual no navegador ──────────────────────────────────────
+
+def test_abrir_conversa_ja_mostra_como_lida_na_lista(client, db, allowed_user):
+    """A lista era montada antes de marcar como lida: o ponto azul continuava."""
+    conv_id = incoming(db)
+    login(client)
+    html = client.get(f"/conversas?c={conv_id}").text
+    assert 'class="selected unread"' not in html
+    assert 'class="selected "' in html
+
+
+def test_parcial_informa_o_estado_da_janela(client, db, clock, allowed_user):
+    """O JS recarrega a página quando a janela muda (ex: contato escreveu e reabriu)."""
+    conv_id = incoming(db)
+    login(client)
+    assert 'data-window-open="1"' in client.get(f"/partials/conversa/{conv_id}").text
+    clock.now = NOW + datetime.timedelta(hours=30)
+    assert 'data-window-open="0"' in client.get(f"/partials/conversa/{conv_id}").text
